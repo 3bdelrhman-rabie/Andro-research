@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Hyperresearch</string>
+    <string name="mcp_channel_name">Local MCP SSE Server</string>
+    <string name="mcp_channel_description">Keeps the embedded Ktor SSE MCP server active in the background for AI clients.</string>
+</resources>

@@ -1,0 +1,47 @@
+package com.hyperresearch.android.mcp
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+
+@Serializable
+data class JsonRpcRequest(
+    val jsonrpc: String = "2.0",
+    val id: JsonElement? = null,
+    val method: String,
+    val params: JsonObject? = null
+)
+
+@Serializable
+data class JsonRpcResponse(
+    val jsonrpc: String = "2.0",
+    val id: JsonElement? = null,
+    val result: JsonElement? = null,
+    val error: JsonRpcError? = null
+)
+
+@Serializable
+data class JsonRpcError(
+    val code: Int,
+    val message: String
+)
+
+data class McpServerStatus(
+    val running: Boolean = false,
+    val host: String = "127.0.0.1",
+    val port: Int = 8080,
+    val activeConnections: Int = 0
+) {
+    val sseEndpointUrl: String get() = "http://localhost:$port/sse"
+    val clientConfigJson: String
+        get() = """
+            {
+              "mcpServers": {
+                "hyperresearch": {
+                  "transport": "sse",
+                  "url": "http://localhost:$port/sse"
+                }
+              }
+            }
+        """.trimIndent()
+}

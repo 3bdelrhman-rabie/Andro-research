@@ -1,0 +1,8 @@
+{
+  "name": "Hyperresearch Android Studio",
+  "description": "Native Kotlin & Jetpack Compose 16-step deep research agent, Room vault, and Ktor SSE MCP server workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
