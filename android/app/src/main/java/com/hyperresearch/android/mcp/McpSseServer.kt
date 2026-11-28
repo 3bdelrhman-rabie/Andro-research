@@ -22,6 +22,7 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.request.receiveText
@@ -164,15 +165,14 @@ class McpSseServer(
         }
 
         val engine = try {
-            val built = embeddedServer(
-                CIO,
-                port = clampedPort,
-                host = "0.0.0.0",
-                configure = {
-                    // Prevent Ktor CIO's 45s default idle timeout from closing long-lived SSE streams.
-                    connectionIdleTimeoutSeconds = 86400
+            val built = embeddedServer(CIO, configure = {
+                connector {
+                    host = "0.0.0.0"
+                    port = clampedPort
                 }
-            ) {
+                // Prevent Ktor CIO's 45s default idle timeout from closing long-lived SSE streams.
+                connectionIdleTimeoutSeconds = 86400
+            }) {
                 install(CORS) {
                     anyHost()
                     allowMethod(HttpMethod.Get)
