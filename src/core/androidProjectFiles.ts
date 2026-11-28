@@ -2,9 +2,14 @@ import settingsGradle from '../../android/settings.gradle.kts?raw';
 import rootBuildGradle from '../../android/build.gradle.kts?raw';
 import libsVersionsToml from '../../android/gradle/libs.versions.toml?raw';
 import appBuildGradle from '../../android/app/build.gradle.kts?raw';
+import proguardRules from '../../android/app/proguard-rules.pro?raw';
 import androidManifest from '../../android/app/src/main/AndroidManifest.xml?raw';
 import networkSecurityConfig from '../../android/app/src/main/res/xml/network_security_config.xml?raw';
 import themesXml from '../../android/app/src/main/res/values/themes.xml?raw';
+import icLauncherBgXml from '../../android/app/src/main/res/drawable/ic_launcher_background.xml?raw';
+import icLauncherFgXml from '../../android/app/src/main/res/drawable/ic_launcher_foreground.xml?raw';
+import icLauncherXml from '../../android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml?raw';
+import icLauncherRoundXml from '../../android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml?raw';
 
 import untrustedSourceFenceKt from '../../android/app/src/main/java/com/hyperresearch/android/security/UntrustedSourceFence.kt?raw';
 import wikiLinkParserKt from '../../android/app/src/main/java/com/hyperresearch/android/security/WikiLinkParser.kt?raw';
@@ -58,12 +63,17 @@ export interface AndroidSourceFile {
 
 export const ANDROID_PROJECT_FILES: AndroidSourceFile[] = [
   { path: 'android/app/build.gradle.kts', category: 'Gradle & Manifest', content: appBuildGradle },
+  { path: 'android/app/proguard-rules.pro', category: 'Gradle & Manifest', content: proguardRules },
   { path: 'android/gradle/libs.versions.toml', category: 'Gradle & Manifest', content: libsVersionsToml },
   { path: 'android/build.gradle.kts', category: 'Gradle & Manifest', content: rootBuildGradle },
   { path: 'android/settings.gradle.kts', category: 'Gradle & Manifest', content: settingsGradle },
   { path: 'android/app/src/main/AndroidManifest.xml', category: 'Gradle & Manifest', content: androidManifest },
   { path: 'android/app/src/main/res/xml/network_security_config.xml', category: 'Gradle & Manifest', content: networkSecurityConfig },
   { path: 'android/app/src/main/res/values/themes.xml', category: 'Gradle & Manifest', content: themesXml },
+  { path: 'android/app/src/main/res/drawable/ic_launcher_background.xml', category: 'Gradle & Manifest', content: icLauncherBgXml },
+  { path: 'android/app/src/main/res/drawable/ic_launcher_foreground.xml', category: 'Gradle & Manifest', content: icLauncherFgXml },
+  { path: 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml', category: 'Gradle & Manifest', content: icLauncherXml },
+  { path: 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml', category: 'Gradle & Manifest', content: icLauncherRoundXml },
 
   { path: 'android/app/src/main/java/com/hyperresearch/android/mcp/McpSseServer.kt', category: 'MCP Server (Ktor SSE)', content: mcpSseServerKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/mcp/McpForegroundService.kt', category: 'MCP Server (Ktor SSE)', content: mcpForegroundServiceKt },

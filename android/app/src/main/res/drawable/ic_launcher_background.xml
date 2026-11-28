@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep obsidian-to-slate diagonal gradient -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="108"
+                android:endY="108"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear">
+                <item
+                    android:color="#0D1117"
+                    android:offset="0.0" />
+                <item
+                    android:color="#161B22"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle orthogonal coordinate grid (#1E293B) -->
+    <path
+        android:pathData="M18,0v108 M36,0v108 M54,0v108 M72,0v108 M90,0v108 M0,18h108 M0,36h108 M0,54h108 M0,72h108 M0,90h108"
+        android:strokeAlpha="0.55"
+        android:strokeColor="#1E293B"
+        android:strokeWidth="0.75" />
+
+    <!-- Subtle geometric knowledge-graph lattice (#1E293B) -->
+    <path
+        android:pathData="M18,36 L36,18 L72,18 L90,36 M18,72 L36,90 L72,90 L90,72 M18,36 L18,72 M90,36 L90,72 M36,18 L54,54 L72,18 M36,90 L54,54 L72,90"
+        android:strokeAlpha="0.85"
+        android:strokeColor="#1E293B"
+        android:strokeWidth="1.0" />
+
+    <!-- Perimeter lattice intersection nodes -->
+    <path
+        android:fillAlpha="0.85"
+        android:fillColor="#1E293B"
+        android:pathData="M18,36m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M36,18m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M72,18m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M90,36m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M18,72m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M36,90m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M72,90m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0 M90,72m-2,0a2,2 0,1 1,4 0a2,2 0,1 1,-4 0" />
+</vector>

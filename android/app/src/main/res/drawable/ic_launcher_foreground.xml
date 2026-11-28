@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft ambient cyan/blue lens glow inside the 66dp safe zone -->
+    <path
+        android:fillAlpha="0.14"
+        android:fillColor="#38BDF8"
+        android:pathData="M50,49m-20,0a20,20 0,1 1,40 0a20,20 0,1 1,-40 0" />
+
+    <!-- Outer orbital synthesis arc -->
+    <path
+        android:pathData="M34,35 A22,22 0 0,1 70,38"
+        android:strokeAlpha="0.45"
+        android:strokeColor="#58A6FF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.5" />
+
+    <!-- Connected research node edges inside lens + external lead node -->
+    <path
+        android:pathData="M43.5,47.5 L54.5,42.5 L51.5,55.5 Z M54.5,42.5 L71.5,33.5"
+        android:strokeColor="#58A6FF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.0" />
+
+    <!-- Magnifying-glass handle -->
+    <path
+        android:pathData="M62.8,61.8 L76.0,75.0"
+        android:strokeLineCap="round"
+        android:strokeWidth="5.2">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="76"
+                android:endY="75"
+                android:startX="62"
+                android:startY="61"
+                android:type="linear">
+                <item
+                    android:color="#38BDF8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#58A6FF"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Primary magnifying lens ring -->
+    <path
+        android:pathData="M50,49m-17.5,0a17.5,17.5 0,1 1,35 0a17.5,17.5 0,1 1,-35 0"
+        android:strokeWidth="4.0">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="68"
+                android:endY="67"
+                android:startX="32"
+                android:startY="31"
+                android:type="linear">
+                <item
+                    android:color="#38BDF8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#58A6FF"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Neural research nodes (outer rings in Cyan/Blue) -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M43.5,47.5m-3.6,0a3.6,3.6 0,1 1,7.2 0a3.6,3.6 0,1 1,-7.2 0 M54.5,42.5m-3.8,0a3.8,3.8 0,1 1,7.6 0a3.8,3.8 0,1 1,-7.6 0 M51.5,55.5m-3.4,0a3.4,3.4 0,1 1,6.8 0a3.4,3.4 0,1 1,-6.8 0" />
+    <path
+        android:fillColor="#58A6FF"
+        android:pathData="M71.5,33.5m-3.2,0a3.2,3.2 0,1 1,6.4 0a3.2,3.2 0,1 1,-6.4 0" />
+
+    <!-- Crisp luminous node cores -->
+    <path
+        android:fillColor="#F0F6FC"
+        android:pathData="M43.5,47.5m-1.6,0a1.6,1.6 0,1 1,3.2 0a1.6,1.6 0,1 1,-3.2 0 M54.5,42.5m-1.7,0a1.7,1.7 0,1 1,3.4 0a1.7,1.7 0,1 1,-3.4 0 M51.5,55.5m-1.5,0a1.5,1.5 0,1 1,3.0 0a1.5,1.5 0,1 1,-3.0 0 M71.5,33.5m-1.4,0a1.4,1.4 0,1 1,2.8 0a1.4,1.4 0,1 1,-2.8 0" />
+</vector>
