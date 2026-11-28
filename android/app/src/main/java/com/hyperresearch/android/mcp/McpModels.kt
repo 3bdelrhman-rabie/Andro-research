@@ -28,11 +28,12 @@ data class JsonRpcError(
 
 data class McpServerStatus(
     val running: Boolean = false,
-    val host: String = "127.0.0.1",
+    val host: String = "0.0.0.0",
     val port: Int = 8080,
     val activeConnections: Int = 0
 ) {
     val sseEndpointUrl: String get() = "http://localhost:$port/sse"
+    val streamableEndpointUrl: String get() = "http://localhost:$port/mcp"
     val clientConfigJson: String
         get() = """
             {
@@ -45,3 +46,4 @@ data class McpServerStatus(
             }
         """.trimIndent()
 }
+

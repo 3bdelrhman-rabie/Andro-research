@@ -6,10 +6,12 @@ import com.hyperresearch.android.engine.CiteChecker
 import com.hyperresearch.android.engine.Modality
 import com.hyperresearch.android.engine.PipelineTier
 import com.hyperresearch.android.engine.ResearchPipelineEngine
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
@@ -17,8 +19,10 @@ import io.ktor.server.engine.embeddedServer
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.request.receiveText
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -52,15 +56,15 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Embedded Ktor CIO + SSE MCP Server implementing the standard MCP HTTP/SSE transport:
- * - GET  /sse      -> emits `endpoint` event pointing to `/messages?sessionId=<uuid>`, periodic keepalive pings, and JSON-RPC responses
- * - POST /messages -> accepts JSON-RPC 2.0 requests (`initialize`, `tools/list`, `tools/call`, `ping`)
+ * Embedded Ktor CIO MCP Server supporting dual transports for maximum Android MCP client compatibility:
+ * 1. Legacy HTTP+SSE:
+ *    - GET  /sse      -> emits `endpoint` event pointing to `/messages?sessionId=<uuid>`, 25s keepalives, and JSON-RPC responses
+ *    - POST /messages -> accepts JSON-RPC 2.0 requests and dispatches responses over the SSE channel
+ * 2. Streamable HTTP:
+ *    - POST /sse      -> accepts direct JSON-RPC 2.0 requests and returns `application/json` immediately
+ *    - POST /mcp      -> accepts direct JSON-RPC 2.0 requests and returns `application/json` immediately
  *
- * Registered MCP tools:
- * - deep_research
- * - search_vault
- * - verify_citations
- * - get_research_status
+ * Binds to `0.0.0.0` so localhost, 127.0.0.1, and LAN clients can connect.
  */
 class McpSseServer(
     private val vaultRepository: VaultRepository,
@@ -97,21 +101,27 @@ class McpSseServer(
         if (server != null) return
         val clampedPort = port.coerceIn(1024, 65535)
 
-        val engine = embeddedServer(CIO, host = "127.0.0.1", port = clampedPort) {
+        val engine = embeddedServer(CIO, host = "0.0.0.0", port = clampedPort) {
             install(SSE)
             install(ContentNegotiation) { json(json) }
             install(CORS) {
                 anyHost()
                 allowMethod(HttpMethod.Get)
                 allowMethod(HttpMethod.Post)
+                allowMethod(HttpMethod.Delete)
+                allowMethod(HttpMethod.Options)
                 allowHeader(HttpHeaders.ContentType)
+                allowHeader(HttpHeaders.Accept)
+                allowHeader("Mcp-Session-Id")
+                exposeHeader("Mcp-Session-Id")
             }
 
             routing {
                 get("/health") {
+                    vaultRepository.appendMcpLog("HTTP", "GET /health", "200 OK · active=${sessions.size}")
                     call.respondText(
-                        """{"status":"ok","transport":"sse","active_connections":${sessions.size}}""",
-                        io.ktor.http.ContentType.Application.Json
+                        """{"status":"ok","host":"0.0.0.0","transports":["sse","streamable-http"],"active_connections":${sessions.size}}""",
+                        ContentType.Application.Json
                     )
                 }
 
@@ -120,7 +130,7 @@ class McpSseServer(
                     val outbound = Channel<ServerSentEvent>(capacity = Channel.BUFFERED)
                     sessions[sessionId] = outbound
                     updateActiveConnections()
-                    vaultRepository.appendMcpLog("SSE", "CONNECT", "Session $sessionId connected on /sse")
+                    vaultRepository.appendMcpLog("SSE", "GET /sse", "200 OK · session $sessionId connected")
 
                     val heartbeatJob = launch {
                         while (isActive) {
@@ -139,7 +149,7 @@ class McpSseServer(
                         sessions.remove(sessionId)
                         outbound.close()
                         updateActiveConnections()
-                        vaultRepository.appendMcpLog("SSE", "DISCONNECT", "Session $sessionId closed")
+                        vaultRepository.appendMcpLog("SSE", "GET /sse", "CLOSED · session $sessionId disconnected")
                     }
                 }
 
@@ -148,18 +158,18 @@ class McpSseServer(
                     val rawBody = call.receiveText()
                     val request = runCatching { json.decodeFromString<JsonRpcRequest>(rawBody) }.getOrNull()
                     if (request == null) {
+                        vaultRepository.appendMcpLog("IN", "POST /messages", "400 Bad Request · invalid JSON-RPC")
                         val errPayload = json.encodeToString(
                             JsonRpcResponse(error = JsonRpcError(code = -32700, message = "Parse error: Invalid JSON-RPC payload"))
                         )
-                        call.respondText(errPayload, io.ktor.http.ContentType.Application.Json, HttpStatusCode.BadRequest)
+                        call.respondText(errPayload, ContentType.Application.Json, HttpStatusCode.BadRequest)
                         return@post
                     }
 
-                    vaultRepository.appendMcpLog("IN", request.method, rawBody.take(180))
                     val response = try {
                         handleJsonRpc(request)
                     } catch (e: Exception) {
-                        vaultRepository.appendMcpLog("SERVER", "ERROR", e.message ?: "Unhandled JSON-RPC exception")
+                        vaultRepository.appendMcpLog("IN", "POST /messages", "500 Error (${request.method}): ${e.message ?: "unknown"}")
                         JsonRpcResponse(
                             id = request.id,
                             error = JsonRpcError(code = -32603, message = "Internal error: ${e.message ?: "unknown"}")
@@ -171,14 +181,42 @@ class McpSseServer(
                         val sessionChannel = sessionId?.let { sessions[it] }
                         if (sessionChannel != null) {
                             sessionChannel.trySend(ServerSentEvent(data = encoded, event = "message"))
-                            vaultRepository.appendMcpLog("OUT", request.method, "Dispatched to SSE session $sessionId")
+                            val rpcStatus = if (response.error != null) "error=${response.error.code}" else "ok"
+                            vaultRepository.appendMcpLog("IN", "POST /messages", "202 Accepted · ${request.method} -> SSE $sessionId ($rpcStatus)")
                             call.respond(HttpStatusCode.Accepted, "Accepted")
                         } else {
-                            call.respondText(encoded, io.ktor.http.ContentType.Application.Json)
+                            val statusLabel = if (response.error != null) "200 OK (JSON-RPC ${response.error.code})" else "200 OK"
+                            vaultRepository.appendMcpLog("IN", "POST /messages", "$statusLabel · ${request.method} (direct JSON)")
+                            call.respondText(encoded, ContentType.Application.Json)
                         }
                     } else {
+                        vaultRepository.appendMcpLog("IN", "POST /messages", "202 Accepted · ${request.method} (notification)")
                         call.respond(HttpStatusCode.Accepted, "Accepted")
                     }
+                }
+
+                post("/sse") {
+                    handleDirectJsonRpcPost(call, path = "/sse")
+                }
+
+                post("/mcp") {
+                    handleDirectJsonRpcPost(call, path = "/mcp")
+                }
+
+                get("/mcp") {
+                    vaultRepository.appendMcpLog("HTTP", "GET /mcp", "405 Method Not Allowed · use POST /mcp or GET /sse")
+                    call.response.header(HttpHeaders.Allow, "POST, DELETE")
+                    call.respondText(
+                        """{"error":"Use POST /mcp for Streamable HTTP or GET /sse for legacy SSE"}""",
+                        ContentType.Application.Json,
+                        HttpStatusCode.MethodNotAllowed
+                    )
+                }
+
+                delete("/mcp") {
+                    val sessionHeader = call.request.headers["Mcp-Session-Id"] ?: "none"
+                    vaultRepository.appendMcpLog("HTTP", "DELETE /mcp", "204 No Content · session=$sessionHeader")
+                    call.respond(HttpStatusCode.NoContent)
                 }
             }
         }
@@ -187,13 +225,60 @@ class McpSseServer(
         server = engine
         _status.value = McpServerStatus(
             running = true,
-            host = "127.0.0.1",
+            host = "0.0.0.0",
             port = clampedPort,
             activeConnections = sessions.size
         )
         scope.launch(Dispatchers.IO) {
-            vaultRepository.appendMcpLog("SERVER", "START", "Ktor CIO SSE MCP server listening on http://localhost:$clampedPort/sse")
+            vaultRepository.appendMcpLog(
+                "SERVER",
+                "START",
+                "Listening on 0.0.0.0:$clampedPort (GET/POST /sse, POST /mcp, POST /messages)"
+            )
         }
+    }
+
+    private suspend fun handleDirectJsonRpcPost(call: ApplicationCall, path: String) {
+        val rawBody = call.receiveText()
+        val request = runCatching { json.decodeFromString<JsonRpcRequest>(rawBody) }.getOrNull()
+        if (request == null) {
+            vaultRepository.appendMcpLog("IN", "POST $path", "400 Bad Request · invalid JSON-RPC")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(error = JsonRpcError(code = -32700, message = "Parse error: Invalid JSON-RPC payload"))
+            )
+            call.respondText(errPayload, ContentType.Application.Json, HttpStatusCode.BadRequest)
+            return
+        }
+
+        val response = try {
+            handleJsonRpc(request)
+        } catch (e: Exception) {
+            vaultRepository.appendMcpLog("IN", "POST $path", "500 Error (${request.method}): ${e.message ?: "unknown"}")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = request.id,
+                    error = JsonRpcError(code = -32603, message = "Internal error: ${e.message ?: "unknown"}")
+                )
+            )
+            call.respondText(errPayload, ContentType.Application.Json, HttpStatusCode.InternalServerError)
+            return
+        }
+
+        if (response == null) {
+            vaultRepository.appendMcpLog("IN", "POST $path", "202 Accepted · ${request.method}")
+            call.respond(HttpStatusCode.Accepted)
+            return
+        }
+
+        if (request.method == "initialize") {
+            val sessionHeader = call.request.headers["Mcp-Session-Id"] ?: UUID.randomUUID().toString()
+            call.response.header("Mcp-Session-Id", sessionHeader)
+        }
+
+        val encoded = json.encodeToString(response)
+        val rpcDetail = if (response.error != null) "200 OK (JSON-RPC ${response.error.code})" else "200 OK"
+        vaultRepository.appendMcpLog("IN", "POST $path", "$rpcDetail · ${request.method}")
+        call.respondText(encoded, ContentType.Application.Json, HttpStatusCode.OK)
     }
 
     @Synchronized
@@ -206,7 +291,7 @@ class McpSseServer(
         server = null
         _status.value = _status.value.copy(running = false, activeConnections = 0)
         scope.launch(Dispatchers.IO) {
-            vaultRepository.appendMcpLog("SERVER", "STOP", "Embedded MCP SSE server stopped")
+            vaultRepository.appendMcpLog("SERVER", "STOP", "Embedded MCP server stopped")
         }
     }
 
@@ -216,19 +301,26 @@ class McpSseServer(
 
     private suspend fun handleJsonRpc(request: JsonRpcRequest): JsonRpcResponse? {
         return when (request.method) {
-            "initialize" -> JsonRpcResponse(
-                id = request.id,
-                result = buildJsonObject {
-                    put("protocolVersion", "2024-11-05")
-                    put("capabilities", buildJsonObject {
-                        put("tools", buildJsonObject { put("listChanged", false) })
-                    })
-                    put("serverInfo", buildJsonObject {
-                        put("name", "hyperresearch-android")
-                        put("version", "0.13.3")
-                    })
+            "initialize" -> {
+                val clientVersion = request.params?.get("protocolVersion")?.jsonPrimitive?.contentOrNull
+                val negotiatedVersion = when (clientVersion) {
+                    "2024-11-05", "2025-03-26", "2025-06-18" -> clientVersion
+                    else -> "2024-11-05"
                 }
-            )
+                JsonRpcResponse(
+                    id = request.id,
+                    result = buildJsonObject {
+                        put("protocolVersion", negotiatedVersion)
+                        put("capabilities", buildJsonObject {
+                            put("tools", buildJsonObject { put("listChanged", false) })
+                        })
+                        put("serverInfo", buildJsonObject {
+                            put("name", "hyperresearch-android")
+                            put("version", "0.13.3")
+                        })
+                    }
+                )
+            }
 
             "notifications/initialized", "notifications/cancelled" -> null
 
