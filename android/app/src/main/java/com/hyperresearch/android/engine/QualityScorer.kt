@@ -18,10 +18,13 @@ object QualityScorer {
     const val RETRACTED_FLOOR = 0.05
 
     fun tierToNumeric(tier: String?): Double = when (tier?.trim()?.lowercase()) {
-        "primary" -> 1.0
-        "secondary" -> 0.6
-        "commentary" -> 0.3
-        else -> 0.5
+        "ground_truth", "primary" -> 1.0
+        "institutional" -> 0.85
+        "practitioner" -> 0.70
+        "unknown" -> 0.60
+        "secondary" -> 0.60
+        "commentary" -> 0.40
+        else -> 0.50
     }
 
     /**
@@ -87,7 +90,8 @@ object QualityScorer {
         activeWeight += 0.35
 
         if (utilityScore != null) {
-            weightedSum += utilityScore.coerceIn(0.0, 1.0) * 0.30
+            val normalizedUtility = if (utilityScore > 1.0) utilityScore / 18.0 else utilityScore
+            weightedSum += normalizedUtility.coerceIn(0.0, 1.0) * 0.30
             activeWeight += 0.30
         }
         if (authorityScore != null) {
@@ -121,6 +125,20 @@ object QualityScorer {
         isRetracted = isRetracted
     )
 
+    fun computeQualityScore(
+        sourceTier: SourceTier,
+        utilityScore: Int?,
+        authorityScore: Double?,
+        centralityScore: Double?,
+        isRetracted: Boolean
+    ): Double = computeQualityScoreRenormalized(
+        sourceTier = sourceTier.key,
+        utilityScore = utilityScore?.toDouble(),
+        authorityScore = authorityScore,
+        centralityScore = centralityScore,
+        isRetracted = isRetracted
+    )
+
     /**
      * Recompute quality scores for an entire investigation corpus using vault-relative citation percentiles
      * and computed graph centrality ranks.
@@ -135,7 +153,7 @@ object QualityScorer {
             val cent = centralityBySourceId[src.id]
             val quality = computeQualityScoreRenormalized(
                 sourceTier = src.sourceTier,
-                utilityScore = src.utilityScore,
+                utilityScore = src.utilityScore?.toDouble(),
                 authorityScore = auth,
                 centralityScore = cent,
                 isRetracted = src.isRetracted

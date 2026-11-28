@@ -1060,7 +1060,7 @@ class McpSseServer(
         val provider = args["provider"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "mcp-fetch" }
 
         val extracted = contentExtractor.fetchAndExtract(
-            rawUrl = url,
+            url = url,
             settings = settingsRepository.settings.value
         ) ?: return ToolCallResult(
             """{"ok":false,"error":"Failed to fetch or extract public HTTP/HTTPS content from $url","error_code":"FETCH_ERROR"}""",
