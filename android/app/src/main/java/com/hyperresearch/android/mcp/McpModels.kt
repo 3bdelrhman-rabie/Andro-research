@@ -8,8 +8,10 @@ import kotlinx.serialization.json.JsonObject
 data class JsonRpcRequest(
     val jsonrpc: String = "2.0",
     val id: JsonElement? = null,
-    val method: String,
-    val params: JsonObject? = null
+    val method: String? = null,
+    val params: JsonObject? = null,
+    val result: JsonElement? = null,
+    val error: JsonRpcError? = null
 )
 
 @Serializable
@@ -23,14 +25,16 @@ data class JsonRpcResponse(
 @Serializable
 data class JsonRpcError(
     val code: Int,
-    val message: String
+    val message: String,
+    val data: JsonElement? = null
 )
 
 data class McpServerStatus(
     val running: Boolean = false,
     val host: String = "0.0.0.0",
     val port: Int = 8080,
-    val activeConnections: Int = 0
+    val activeConnections: Int = 0,
+    val lastError: String? = null
 ) {
     val sseEndpointUrl: String get() = "http://localhost:$port/sse"
     val streamableEndpointUrl: String get() = "http://localhost:$port/mcp"

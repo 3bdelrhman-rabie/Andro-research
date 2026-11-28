@@ -17,6 +17,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
@@ -26,37 +27,41 @@ import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
-import io.ktor.server.sse.SSE
-import io.ktor.server.sse.sse
-import io.ktor.sse.ServerSentEvent
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.net.URI
@@ -64,11 +69,13 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Embedded Ktor CIO MCP Server supporting dual transports:
- * 1. Legacy HTTP+SSE (`GET /sse` + `POST /messages?sessionId=...`) using `Channel.UNLIMITED`
- *    and immediate `202 Accepted` HTTP responses so `POST /messages` never blocks the SSE reader.
- * 2. Streamable HTTP (`POST /sse` and `POST /mcp`) returning `application/json` responses with
- *    `Mcp-Session-Id` echoed on every response.
+ * Embedded Ktor CIO MCP Server supporting dual transports matching the official MCP Python SDK:
+ * 1. Legacy HTTP+SSE (`GET /sse` + `POST /messages?sessionId=...`) using raw flushed UTF-8 SSE
+ *    streams (`Content-Type: text/event-stream; charset=utf-8`), 15s keepalive pings,
+ *    `Channel.UNLIMITED` queues, and immediate `202 Accepted` responses on `POST /messages`.
+ * 2. Streamable HTTP (`POST /mcp`, `GET /mcp`, `DELETE /mcp`, and `POST /sse`) implementing
+ *    `Accept` content negotiation (`text/event-stream` vs `application/json`),
+ *    `Mcp-Session-Id` lifecycle tracking, and `GET /mcp` SSE keepalive streams.
  *
  * Exposes all 13 original `hyperresearch/mcp/server.py` tools plus the 4 Android pipeline tools
  * (17 tools total) backed by Room (`VaultRepository`), `ContentExtractor`, `ResearchPipelineEngine`,
@@ -89,16 +96,29 @@ class McpSseServer(
     }
 
     private val sessions = ConcurrentHashMap<String, Channel<OutboundSseEnvelope>>()
+    private val streamableSessions = ConcurrentHashMap<String, StreamableSessionState>()
     private val activeJobs = ConcurrentHashMap<String, ActiveResearchJob>()
     private var server: EmbeddedServer<*, *>? = null
+    private var currentPort: Int = 8080
 
     private val _status = MutableStateFlow(McpServerStatus())
     val status: StateFlow<McpServerStatus> = _status.asStateFlow()
 
     private data class OutboundSseEnvelope(
-        val event: ServerSentEvent,
+        val eventName: String = "message",
+        val data: String,
         val rpcId: String? = null,
         val rpcMethod: String? = null
+    )
+
+    private data class StreamableSessionState(
+        val sessionId: String,
+        val createdAtMs: Long = System.currentTimeMillis(),
+        @Volatile var lastSeenMs: Long = System.currentTimeMillis(),
+        @Volatile var protocolVersion: String = "2025-03-26",
+        @Volatile var initialized: Boolean = false,
+        val outbound: Channel<String> = Channel(capacity = Channel.UNLIMITED),
+        @Volatile var activeGetStreams: Int = 0
     )
 
     private data class ActiveResearchJob(
@@ -137,112 +157,180 @@ class McpSseServer(
 
     @Synchronized
     fun start(port: Int) {
-        if (server != null) return
         val clampedPort = port.coerceIn(1024, 65535)
+        if (server != null) {
+            if (currentPort == clampedPort) return
+            stop()
+        }
 
-        val engine = embeddedServer(CIO, host = "0.0.0.0", port = clampedPort) {
-            install(SSE)
-            install(CORS) {
-                anyHost()
-                allowMethod(HttpMethod.Get)
-                allowMethod(HttpMethod.Post)
-                allowMethod(HttpMethod.Delete)
-                allowMethod(HttpMethod.Options)
-                allowHeader(HttpHeaders.ContentType)
-                allowHeader(HttpHeaders.Accept)
-                allowHeader("Mcp-Session-Id")
-                exposeHeader("Mcp-Session-Id")
-            }
-
-            routing {
-                get("/health") {
-                    vaultRepository.appendMcpLog("HTTP", "GET /health", "200 OK · active=${sessions.size}")
-                    call.respondText(
-                        """{"status":"ok","host":"0.0.0.0","transports":["sse","streamable-http"],"active_connections":${sessions.size}}""",
-                        ContentType.Application.Json
-                    )
+        val engine = try {
+            val built = embeddedServer(
+                CIO,
+                port = clampedPort,
+                host = "0.0.0.0",
+                configure = {
+                    // Prevent Ktor CIO's 45s default idle timeout from closing long-lived SSE streams.
+                    connectionIdleTimeoutSeconds = 86400
+                }
+            ) {
+                install(CORS) {
+                    anyHost()
+                    allowMethod(HttpMethod.Get)
+                    allowMethod(HttpMethod.Post)
+                    allowMethod(HttpMethod.Delete)
+                    allowMethod(HttpMethod.Options)
+                    allowMethod(HttpMethod.Head)
+                    allowHeader(HttpHeaders.ContentType)
+                    allowHeader(HttpHeaders.Accept)
+                    allowHeader(HttpHeaders.Authorization)
+                    allowHeader("Mcp-Session-Id")
+                    allowHeader("MCP-Protocol-Version")
+                    allowHeader("Last-Event-ID")
+                    exposeHeader("Mcp-Session-Id")
+                    exposeHeader("MCP-Protocol-Version")
                 }
 
-                sse("/sse") {
-                    val sessionId = UUID.randomUUID().toString()
-                    val outbound = Channel<OutboundSseEnvelope>(capacity = Channel.UNLIMITED)
-                    sessions[sessionId] = outbound
-                    updateActiveConnections()
-                    vaultRepository.appendMcpLog("SSE", "GET /sse", "200 OK · session $sessionId connected")
-
-                    val heartbeatJob = launch {
-                        while (isActive) {
-                            delay(20_000)
-                            runCatching {
-                                outbound.trySend(OutboundSseEnvelope(ServerSentEvent(comments = "ping")))
-                            }
-                        }
-                    }
-
-                    try {
-                        val endpointPath = "/messages?sessionId=$sessionId"
-                        send(ServerSentEvent(data = endpointPath, event = "endpoint"))
-                        vaultRepository.appendMcpLog("OUT", "SSE", "sent endpoint=$endpointPath")
-
-                        for (envelope in outbound) {
-                            val sent = runCatching { send(envelope.event) }
-                            if (sent.isFailure) break
-                            if (envelope.rpcMethod != null) {
-                                vaultRepository.appendMcpLog(
-                                    "OUT",
-                                    "SSE",
-                                    "sent id=${envelope.rpcId ?: "null"} method=${envelope.rpcMethod}"
-                                )
-                            }
-                        }
-                    } finally {
-                        heartbeatJob.cancel()
-                        sessions.remove(sessionId)
-                        outbound.close()
-                        updateActiveConnections()
-                        vaultRepository.appendMcpLog("SSE", "GET /sse", "CLOSED · session $sessionId disconnected")
-                    }
-                }
-
-                post("/messages") {
-                    val sessionId = call.request.queryParameters["sessionId"]
-                    val rawBody = call.receiveText()
-                    val request = runCatching { json.decodeFromString<JsonRpcRequest>(rawBody) }.getOrNull()
-                    if (request == null) {
-                        vaultRepository.appendMcpLog("IN", "POST /messages", "400 Bad Request · invalid JSON-RPC")
-                        val errPayload = json.encodeToString(
-                            JsonRpcResponse(
-                                id = JsonNull,
-                                error = JsonRpcError(code = -32700, message = "Parse error: Invalid JSON-RPC payload")
-                            )
+                routing {
+                    get("/health") {
+                        val activeCount = sessions.size + streamableSessions.size
+                        logMcp("HTTP", "GET /health", "200 OK · sse=${sessions.size} streamable=${streamableSessions.size}")
+                        call.respondText(
+                            """{"status":"ok","host":"0.0.0.0","transports":["sse","streamable-http"],"active_connections":$activeCount}""",
+                            ContentType.Application.Json.withCharset(Charsets.UTF_8)
                         )
-                        call.respondText(errPayload, ContentType.Application.Json, HttpStatusCode.BadRequest)
-                        return@post
                     }
 
-                    val isNotification = request.id == null || request.id is JsonNull || request.method.startsWith("notifications/")
-                    if (isNotification) {
-                        vaultRepository.appendMcpLog("IN", "POST /messages", "202 Accepted · notification=${request.method}")
-                        call.respondText("Accepted", ContentType.Text.Plain, HttpStatusCode.Accepted)
-                        return@post
+                    get("/sse") {
+                        val sessionId = UUID.randomUUID().toString()
+                        val outbound = Channel<OutboundSseEnvelope>(capacity = Channel.UNLIMITED)
+                        sessions[sessionId] = outbound
+                        updateActiveConnections()
+                        logMcp("SSE", "GET /sse", "200 OK · session $sessionId connected")
+
+                        call.response.header(HttpHeaders.CacheControl, "no-cache, no-transform")
+                        call.response.header("X-Accel-Buffering", "no")
+
+                        try {
+                            call.respondBytesWriter(
+                                contentType = ContentType.Text.EventStream.withCharset(Charsets.UTF_8),
+                                status = HttpStatusCode.OK
+                            ) {
+                                val endpointPath = "/messages?sessionId=$sessionId"
+                                writeSseEvent(this, event = "endpoint", data = endpointPath)
+                                logMcp("OUT", "SSE", "sent endpoint=$endpointPath")
+
+                                while (currentCoroutineContext().isActive) {
+                                    val envelope = try {
+                                        withTimeoutOrNull(SSE_HEARTBEAT_INTERVAL_MS) { outbound.receive() }
+                                    } catch (_: ClosedReceiveChannelException) {
+                                        break
+                                    }
+
+                                    if (envelope == null) {
+                                        writeSseComment(this, "ping")
+                                    } else {
+                                        writeSseEvent(this, event = envelope.eventName, data = envelope.data)
+                                        if (envelope.rpcMethod != null) {
+                                            logMcp(
+                                                "OUT",
+                                                "SSE",
+                                                "sent id=${envelope.rpcId ?: "null"} method=${envelope.rpcMethod}"
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logMcp("SSE", "GET /sse", "ERROR · session $sessionId: ${e.message ?: "disconnected"}")
+                        } finally {
+                            sessions.remove(sessionId)
+                            outbound.close()
+                            updateActiveConnections()
+                            logMcp("SSE", "GET /sse", "CLOSED · session $sessionId disconnected")
+                        }
                     }
 
-                    val sessionChannel = sessionId?.let { sessions[it] }
-                    if (sessionChannel != null) {
-                        call.respondText("Accepted", ContentType.Text.Plain, HttpStatusCode.Accepted)
-                        vaultRepository.appendMcpLog(
+                    post("/messages") {
+                        val sessionId = (call.request.queryParameters["sessionId"]
+                            ?: call.request.queryParameters["session_id"])
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+
+                        if (sessionId == null) {
+                            logMcp("IN", "POST /messages", "400 Bad Request · missing session_id")
+                            call.respondText(
+                                "session_id is required",
+                                ContentType.Text.Plain.withCharset(Charsets.UTF_8),
+                                HttpStatusCode.BadRequest
+                            )
+                            return@post
+                        }
+
+                        val sessionChannel = sessions[sessionId]
+                        if (sessionChannel == null) {
+                            logMcp("IN", "POST /messages", "404 Not Found · unknown session=$sessionId")
+                            call.respondText(
+                                "Could not find session",
+                                ContentType.Text.Plain.withCharset(Charsets.UTF_8),
+                                HttpStatusCode.NotFound
+                            )
+                            return@post
+                        }
+
+                        val rawBody = call.receiveText()
+                        val request = runCatching { json.decodeFromString<JsonRpcRequest>(rawBody) }.getOrNull()
+                        if (request == null) {
+                            logMcp("IN", "POST /messages", "400 Bad Request · invalid JSON-RPC")
+                            val errPayload = json.encodeToString(
+                                JsonRpcResponse(
+                                    id = JsonNull,
+                                    error = JsonRpcError(code = -32700, message = "Parse error: Invalid JSON-RPC payload")
+                                )
+                            )
+                            call.respondText(
+                                errPayload,
+                                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                                HttpStatusCode.BadRequest
+                            )
+                            return@post
+                        }
+
+                        val method = request.method
+                        val isNotificationOrResponse = method.isNullOrBlank() ||
+                            request.id == null ||
+                            request.id is JsonNull ||
+                            method.startsWith("notifications/")
+
+                        if (isNotificationOrResponse) {
+                            logMcp("IN", "POST /messages", "202 Accepted · ${method ?: "client-response"}")
+                            call.respondText(
+                                "Accepted",
+                                ContentType.Text.Plain.withCharset(Charsets.UTF_8),
+                                HttpStatusCode.Accepted
+                            )
+                            return@post
+                        }
+
+                        call.respondText(
+                            "Accepted",
+                            ContentType.Text.Plain.withCharset(Charsets.UTF_8),
+                            HttpStatusCode.Accepted
+                        )
+                        logMcp(
                             "IN",
                             "POST /messages",
-                            "202 Accepted · dispatching id=${request.id} method=${request.method} -> $sessionId"
+                            "202 Accepted · dispatching id=${request.id} method=$method -> $sessionId"
                         )
                         scope.launch(Dispatchers.IO) {
                             val response = try {
                                 handleJsonRpc(request)
                             } catch (e: Exception) {
-                                vaultRepository.appendMcpLog(
+                                logMcp(
                                     "IN",
                                     "POST /messages",
-                                    "500 Error (${request.method}): ${e.message ?: "unknown"}"
+                                    "500 Error ($method): ${e.message ?: "unknown"}"
                                 )
                                 JsonRpcResponse(
                                     id = request.id,
@@ -253,141 +341,386 @@ class McpSseServer(
                                 val encoded = json.encodeToString(response)
                                 sessionChannel.trySend(
                                     OutboundSseEnvelope(
-                                        event = ServerSentEvent(data = encoded, event = "message"),
+                                        eventName = "message",
+                                        data = encoded,
                                         rpcId = request.id?.toString(),
-                                        rpcMethod = request.method
+                                        rpcMethod = method
                                     )
                                 )
                             }
                         }
-                        return@post
                     }
 
-                    val response = try {
-                        handleJsonRpc(request)
-                    } catch (e: Exception) {
-                        vaultRepository.appendMcpLog("IN", "POST /messages", "500 Error (${request.method}): ${e.message ?: "unknown"}")
-                        JsonRpcResponse(
-                            id = request.id,
-                            error = JsonRpcError(code = -32603, message = "Internal error: ${e.message ?: "unknown"}")
-                        )
+                    post("/sse") {
+                        handleStreamablePost(call, path = "/sse")
                     }
 
-                    if (response != null) {
-                        val encoded = json.encodeToString(response)
-                        val statusLabel = if (response.error != null) "200 OK (JSON-RPC ${response.error.code})" else "200 OK"
-                        vaultRepository.appendMcpLog(
-                            "IN",
-                            "POST /messages",
-                            "$statusLabel · ${request.method} (direct JSON; session=${sessionId ?: "none"})"
-                        )
-                        call.respondText(encoded, ContentType.Application.Json, HttpStatusCode.OK)
-                    } else {
-                        vaultRepository.appendMcpLog("IN", "POST /messages", "202 Accepted · ${request.method}")
-                        call.respondText("Accepted", ContentType.Text.Plain, HttpStatusCode.Accepted)
+                    post("/mcp") {
+                        handleStreamablePost(call, path = "/mcp")
                     }
-                }
 
-                post("/sse") {
-                    handleDirectJsonRpcPost(call, path = "/sse")
-                }
-
-                post("/mcp") {
-                    handleDirectJsonRpcPost(call, path = "/mcp")
-                }
-
-                get("/mcp") {
-                    val sessionHeader = call.request.headers["Mcp-Session-Id"]?.takeIf { it.isNotBlank() }
-                    if (sessionHeader != null) {
-                        call.response.header("Mcp-Session-Id", sessionHeader)
+                    get("/mcp") {
+                        handleStreamableGet(call)
                     }
-                    vaultRepository.appendMcpLog("HTTP", "GET /mcp", "405 Method Not Allowed · use POST /mcp or GET /sse")
-                    call.response.header(HttpHeaders.Allow, "POST, DELETE")
-                    call.respondText(
-                        """{"error":"Use POST /mcp for Streamable HTTP or GET /sse for legacy SSE"}""",
-                        ContentType.Application.Json,
-                        HttpStatusCode.MethodNotAllowed
-                    )
-                }
 
-                delete("/mcp") {
-                    val sessionHeader = call.request.headers["Mcp-Session-Id"]?.takeIf { it.isNotBlank() } ?: "none"
-                    if (sessionHeader != "none") {
-                        call.response.header("Mcp-Session-Id", sessionHeader)
+                    delete("/mcp") {
+                        handleStreamableDelete(call)
                     }
-                    vaultRepository.appendMcpLog("HTTP", "DELETE /mcp", "204 No Content · session=$sessionHeader")
-                    call.respond(HttpStatusCode.NoContent)
                 }
             }
+            built.start(wait = false)
+            built
+        } catch (e: Exception) {
+            server = null
+            _status.value = McpServerStatus(
+                running = false,
+                host = "0.0.0.0",
+                port = clampedPort,
+                activeConnections = 0,
+                lastError = e.message ?: "Failed to bind port $clampedPort"
+            )
+            logMcp("SERVER", "ERROR", "Failed to start on 0.0.0.0:$clampedPort · ${e.message ?: "unknown"}")
+            return
         }
 
-        engine.start(wait = false)
         server = engine
+        currentPort = clampedPort
         _status.value = McpServerStatus(
             running = true,
             host = "0.0.0.0",
             port = clampedPort,
-            activeConnections = sessions.size
+            activeConnections = sessions.size + streamableSessions.size,
+            lastError = null
         )
-        scope.launch(Dispatchers.IO) {
-            vaultRepository.appendMcpLog(
-                "SERVER",
-                "START",
-                "Listening on 0.0.0.0:$clampedPort (GET/POST /sse, POST /mcp, POST /messages)"
-            )
-        }
+        logMcp(
+            "SERVER",
+            "START",
+            "Listening on 0.0.0.0:$clampedPort (GET/POST /sse, POST/GET/DELETE /mcp, POST /messages)"
+        )
     }
 
-    private suspend fun handleDirectJsonRpcPost(call: ApplicationCall, path: String) {
-        val sessionHeader = call.request.headers["Mcp-Session-Id"]?.takeIf { it.isNotBlank() }
-            ?: UUID.randomUUID().toString()
-        call.response.header("Mcp-Session-Id", sessionHeader)
+    private suspend fun handleStreamablePost(call: ApplicationCall, path: String) {
+        reapExpiredStreamableSessions()
+
+        val acceptHeader = call.request.headers[HttpHeaders.Accept]?.lowercase().orEmpty()
+        val acceptsSse = "text/event-stream" in acceptHeader
+        val acceptsJson = "application/json" in acceptHeader
+        val acceptsWildcard = acceptHeader.isBlank() ||
+            "*/*" in acceptHeader ||
+            "application/*" in acceptHeader ||
+            "text/*" in acceptHeader
+
+        if (acceptHeader.isNotBlank() && !acceptsSse && !acceptsJson && !acceptsWildcard) {
+            logMcp("IN", "POST $path", "406 Not Acceptable · Accept=$acceptHeader")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = JsonPrimitive("server-error"),
+                    error = JsonRpcError(
+                        code = -32000,
+                        message = "Not Acceptable: Client must accept application/json or text/event-stream"
+                    )
+                )
+            )
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.NotAcceptable
+            )
+            return
+        }
 
         val rawBody = call.receiveText()
-        val request = runCatching { json.decodeFromString<JsonRpcRequest>(rawBody) }.getOrNull()
-        if (request == null) {
-            vaultRepository.appendMcpLog("IN", "POST $path", "400 Bad Request · invalid JSON-RPC")
+        val rootElement = runCatching { json.parseToJsonElement(rawBody) }.getOrNull()
+        if (rootElement == null || (rootElement !is JsonObject && rootElement !is JsonArray)) {
+            logMcp("IN", "POST $path", "400 Bad Request · invalid JSON-RPC")
             val errPayload = json.encodeToString(
                 JsonRpcResponse(
                     id = JsonNull,
                     error = JsonRpcError(code = -32700, message = "Parse error: Invalid JSON-RPC payload")
                 )
             )
-            call.respondText(errPayload, ContentType.Application.Json, HttpStatusCode.BadRequest)
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.BadRequest
+            )
             return
         }
 
-        val isNotification = request.id == null || request.id is JsonNull || request.method.startsWith("notifications/")
-        if (isNotification) {
-            vaultRepository.appendMcpLog("IN", "POST $path", "202 Accepted · notification=${request.method}")
-            call.respondText("Accepted", ContentType.Text.Plain, HttpStatusCode.Accepted)
-            return
-        }
-
-        val response = try {
-            handleJsonRpc(request)
-        } catch (e: Exception) {
-            vaultRepository.appendMcpLog("IN", "POST $path", "500 Error (${request.method}): ${e.message ?: "unknown"}")
+        val isBatch = rootElement is JsonArray
+        val requests = try {
+            when (rootElement) {
+                is JsonObject -> listOf(json.decodeFromJsonElement<JsonRpcRequest>(rootElement))
+                is JsonArray -> {
+                    if (rootElement.isEmpty()) throw IllegalArgumentException("Empty JSON-RPC batch")
+                    rootElement.map { json.decodeFromJsonElement<JsonRpcRequest>(it) }
+                }
+                else -> emptyList()
+            }
+        } catch (_: Exception) {
+            logMcp("IN", "POST $path", "400 Bad Request · malformed JSON-RPC object")
             val errPayload = json.encodeToString(
                 JsonRpcResponse(
-                    id = request.id,
-                    error = JsonRpcError(code = -32603, message = "Internal error: ${e.message ?: "unknown"}")
+                    id = JsonNull,
+                    error = JsonRpcError(code = -32600, message = "Invalid Request: Could not parse JSON-RPC message")
                 )
             )
-            call.respondText(errPayload, ContentType.Application.Json, HttpStatusCode.InternalServerError)
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.BadRequest
+            )
             return
         }
 
-        if (response == null) {
-            vaultRepository.appendMcpLog("IN", "POST $path", "202 Accepted · ${request.method}")
-            call.respondText("Accepted", ContentType.Text.Plain, HttpStatusCode.Accepted)
+        val hasInitialize = requests.any { it.method == "initialize" }
+        val incomingSessionId = call.request.headers["Mcp-Session-Id"]?.trim()?.takeIf { it.isNotEmpty() }
+        val incomingProtocolVersion = call.request.headers["MCP-Protocol-Version"]?.trim()?.takeIf { it.isNotEmpty() }
+
+        val activeSession: StreamableSessionState? = if (hasInitialize) {
+            val newSessionId = UUID.randomUUID().toString()
+            val created = StreamableSessionState(sessionId = newSessionId)
+            streamableSessions[newSessionId] = created
+            updateActiveConnections()
+            call.response.header("Mcp-Session-Id", newSessionId)
+            created
+        } else if (incomingSessionId != null) {
+            val existing = streamableSessions[incomingSessionId]
+            if (existing == null) {
+                logMcp("IN", "POST $path", "404 Not Found · unknown Mcp-Session-Id=$incomingSessionId")
+                val errPayload = json.encodeToString(
+                    JsonRpcResponse(
+                        id = JsonPrimitive("server-error"),
+                        error = JsonRpcError(code = -32001, message = "Session not found")
+                    )
+                )
+                call.respondText(
+                    errPayload,
+                    ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                    HttpStatusCode.NotFound
+                )
+                return
+            }
+            existing.lastSeenMs = System.currentTimeMillis()
+            if (incomingProtocolVersion != null) {
+                existing.protocolVersion = incomingProtocolVersion
+            }
+            call.response.header("Mcp-Session-Id", existing.sessionId)
+            existing
+        } else {
+            null
+        }
+
+        val responses = mutableListOf<JsonRpcResponse>()
+        for (req in requests) {
+            val method = req.method
+            val isNotificationOrResponse = method.isNullOrBlank() ||
+                req.id == null ||
+                req.id is JsonNull ||
+                method.startsWith("notifications/")
+
+            if (isNotificationOrResponse) {
+                if (method == "notifications/initialized" && activeSession != null) {
+                    activeSession.initialized = true
+                }
+                continue
+            }
+
+            val resp = try {
+                handleJsonRpc(req)
+            } catch (e: Exception) {
+                logMcp("IN", "POST $path", "500 Error ($method): ${e.message ?: "unknown"}")
+                JsonRpcResponse(
+                    id = req.id,
+                    error = JsonRpcError(code = -32603, message = "Internal error: ${e.message ?: "unknown"}")
+                )
+            }
+            if (resp != null) {
+                if (method == "initialize" && activeSession != null) {
+                    val negotiated = (resp.result as? JsonObject)
+                        ?.get("protocolVersion")
+                        ?.let { it as? JsonPrimitive }
+                        ?.contentOrNull
+                    if (!negotiated.isNullOrBlank()) {
+                        activeSession.protocolVersion = negotiated
+                    }
+                }
+                responses += resp
+            }
+        }
+
+        if (responses.isEmpty()) {
+            val label = requests.joinToString(",") { it.method ?: "client-response" }
+            logMcp("IN", "POST $path", "202 Accepted · $label (session=${activeSession?.sessionId ?: "stateless"})")
+            call.respond(HttpStatusCode.Accepted)
             return
         }
 
-        val encoded = json.encodeToString(response)
-        val rpcDetail = if (response.error != null) "200 OK (JSON-RPC ${response.error.code})" else "200 OK"
-        vaultRepository.appendMcpLog("IN", "POST $path", "$rpcDetail · id=${request.id} method=${request.method}")
-        call.respondText(encoded, ContentType.Application.Json, HttpStatusCode.OK)
+        val encodedPayload = if (isBatch) {
+            json.encodeToString(responses)
+        } else {
+            json.encodeToString(responses.first())
+        }
+        val firstReq = requests.firstOrNull()
+        val hasError = responses.any { it.error != null }
+        val modeLabel = if (acceptsSse) "200 OK (SSE)" else "200 OK (JSON)"
+        val errSuffix = if (hasError) " [JSON-RPC error]" else ""
+        logMcp(
+            "IN",
+            "POST $path",
+            "$modeLabel$errSuffix · id=${firstReq?.id} method=${firstReq?.method ?: "batch"} (session=${activeSession?.sessionId ?: "stateless"})"
+        )
+
+        if (acceptsSse) {
+            call.response.header(HttpHeaders.CacheControl, "no-cache, no-transform")
+            call.response.header("X-Accel-Buffering", "no")
+            call.respondBytesWriter(
+                contentType = ContentType.Text.EventStream.withCharset(Charsets.UTF_8),
+                status = HttpStatusCode.OK
+            ) {
+                writeSseEvent(this, event = "message", data = encodedPayload)
+            }
+        } else {
+            call.respondText(
+                encodedPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.OK
+            )
+        }
+    }
+
+    private suspend fun handleStreamableGet(call: ApplicationCall) {
+        reapExpiredStreamableSessions()
+
+        val acceptHeader = call.request.headers[HttpHeaders.Accept]?.lowercase().orEmpty()
+        val acceptsSse = "text/event-stream" in acceptHeader || acceptHeader.isBlank() || "*/*" in acceptHeader
+        if (!acceptsSse) {
+            logMcp("HTTP", "GET /mcp", "406 Not Acceptable · Accept=$acceptHeader")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = JsonPrimitive("server-error"),
+                    error = JsonRpcError(code = -32000, message = "Not Acceptable: Client must accept text/event-stream")
+                )
+            )
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.NotAcceptable
+            )
+            return
+        }
+
+        val sessionId = call.request.headers["Mcp-Session-Id"]?.trim()?.takeIf { it.isNotEmpty() }
+        if (sessionId == null) {
+            logMcp("HTTP", "GET /mcp", "400 Bad Request · missing Mcp-Session-Id")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = JsonPrimitive("server-error"),
+                    error = JsonRpcError(code = -32000, message = "Bad Request: Missing Mcp-Session-Id header")
+                )
+            )
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.BadRequest
+            )
+            return
+        }
+
+        val session = streamableSessions[sessionId]
+        if (session == null) {
+            logMcp("HTTP", "GET /mcp", "404 Not Found · unknown Mcp-Session-Id=$sessionId")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = JsonPrimitive("server-error"),
+                    error = JsonRpcError(code = -32001, message = "Session not found")
+                )
+            )
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.NotFound
+            )
+            return
+        }
+
+        session.activeGetStreams += 1
+        session.lastSeenMs = System.currentTimeMillis()
+        call.response.header("Mcp-Session-Id", sessionId)
+        call.response.header(HttpHeaders.CacheControl, "no-cache, no-transform")
+        call.response.header("X-Accel-Buffering", "no")
+        logMcp("SSE", "GET /mcp", "200 OK · streamable SSE opened for $sessionId")
+
+        try {
+            call.respondBytesWriter(
+                contentType = ContentType.Text.EventStream.withCharset(Charsets.UTF_8),
+                status = HttpStatusCode.OK
+            ) {
+                writeSseComment(this, "connected")
+                while (currentCoroutineContext().isActive) {
+                    val message = try {
+                        withTimeoutOrNull(SSE_HEARTBEAT_INTERVAL_MS) { session.outbound.receive() }
+                    } catch (_: ClosedReceiveChannelException) {
+                        break
+                    }
+                    session.lastSeenMs = System.currentTimeMillis()
+                    if (message == null) {
+                        writeSseComment(this, "ping")
+                    } else {
+                        writeSseEvent(this, event = "message", data = message)
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logMcp("SSE", "GET /mcp", "CLOSED · session $sessionId: ${e.message ?: "disconnected"}")
+        } finally {
+            session.activeGetStreams = (session.activeGetStreams - 1).coerceAtLeast(0)
+            session.lastSeenMs = System.currentTimeMillis()
+        }
+    }
+
+    private suspend fun handleStreamableDelete(call: ApplicationCall) {
+        val sessionId = call.request.headers["Mcp-Session-Id"]?.trim()?.takeIf { it.isNotEmpty() }
+        if (sessionId == null) {
+            logMcp("HTTP", "DELETE /mcp", "400 Bad Request · missing Mcp-Session-Id")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = JsonPrimitive("server-error"),
+                    error = JsonRpcError(code = -32000, message = "Bad Request: Missing Mcp-Session-Id header")
+                )
+            )
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.BadRequest
+            )
+            return
+        }
+
+        val removed = streamableSessions.remove(sessionId)
+        if (removed == null) {
+            logMcp("HTTP", "DELETE /mcp", "404 Not Found · unknown Mcp-Session-Id=$sessionId")
+            val errPayload = json.encodeToString(
+                JsonRpcResponse(
+                    id = JsonPrimitive("server-error"),
+                    error = JsonRpcError(code = -32001, message = "Session not found")
+                )
+            )
+            call.respondText(
+                errPayload,
+                ContentType.Application.Json.withCharset(Charsets.UTF_8),
+                HttpStatusCode.NotFound
+            )
+            return
+        }
+
+        removed.outbound.close()
+        updateActiveConnections()
+        call.response.header("Mcp-Session-Id", sessionId)
+        logMcp("HTTP", "DELETE /mcp", "200 OK · terminated session=$sessionId")
+        call.respond(HttpStatusCode.OK)
     }
 
     @Synchronized
@@ -396,25 +729,70 @@ class McpSseServer(
         activeJobs.clear()
         sessions.values.forEach { it.close() }
         sessions.clear()
-        server?.stop(gracePeriodMillis = 300, timeoutMillis = 1200)
+        streamableSessions.values.forEach { it.outbound.close() }
+        streamableSessions.clear()
+        runCatching {
+            server?.stop(gracePeriodMillis = 300, timeoutMillis = 1200)
+        }
         server = null
         _status.value = _status.value.copy(running = false, activeConnections = 0)
-        scope.launch(Dispatchers.IO) {
-            vaultRepository.appendMcpLog("SERVER", "STOP", "Embedded MCP server stopped")
+        logMcp("SERVER", "STOP", "Embedded MCP server stopped")
+    }
+
+    private fun reapExpiredStreamableSessions() {
+        val now = System.currentTimeMillis()
+        val iterator = streamableSessions.entries.iterator()
+        var removedAny = false
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val s = entry.value
+            if (s.activeGetStreams <= 0 && now - s.lastSeenMs > STREAMABLE_SESSION_IDLE_MS) {
+                s.outbound.close()
+                iterator.remove()
+                removedAny = true
+            }
+        }
+        if (removedAny) {
+            updateActiveConnections()
         }
     }
 
     private fun updateActiveConnections() {
-        _status.value = _status.value.copy(activeConnections = sessions.size)
+        _status.value = _status.value.copy(activeConnections = sessions.size + streamableSessions.size)
+    }
+
+    private fun logMcp(direction: String, method: String, detail: String) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                vaultRepository.appendMcpLog(direction, method, detail)
+            }
+        }
+    }
+
+    private suspend fun writeSseEvent(channel: ByteWriteChannel, event: String, data: String) {
+        val sb = StringBuilder(data.length + event.length + 24)
+        sb.append("event: ").append(event).append('\n')
+        for (line in data.split('\n')) {
+            sb.append("data: ").append(line).append('\n')
+        }
+        sb.append('\n')
+        channel.writeFully(sb.toString().toByteArray(Charsets.UTF_8))
+        channel.flush()
+    }
+
+    private suspend fun writeSseComment(channel: ByteWriteChannel, comment: String) {
+        val frame = ": $comment\n\n".toByteArray(Charsets.UTF_8)
+        channel.writeFully(frame)
+        channel.flush()
     }
 
     private suspend fun handleJsonRpc(request: JsonRpcRequest): JsonRpcResponse? {
         return when (request.method) {
             "initialize" -> {
-                val clientVersion = request.params?.get("protocolVersion")?.jsonPrimitive?.contentOrNull
+                val clientVersion = (request.params?.get("protocolVersion") as? JsonPrimitive)?.contentOrNull
                 val negotiatedVersion = when (clientVersion) {
-                    "2024-11-05", "2025-03-26", "2025-06-18" -> clientVersion
-                    else -> "2024-11-05"
+                    "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" -> clientVersion
+                    else -> "2025-03-26"
                 }
                 JsonRpcResponse(
                     id = request.id,
@@ -441,6 +819,29 @@ class McpSseServer(
 
             "ping" -> JsonRpcResponse(id = request.id, result = buildJsonObject {})
 
+            "prompts/list" -> JsonRpcResponse(
+                id = request.id,
+                result = buildJsonObject {
+                    put("prompts", buildJsonArray {})
+                }
+            )
+
+            "resources/list" -> JsonRpcResponse(
+                id = request.id,
+                result = buildJsonObject {
+                    put("resources", buildJsonArray {})
+                }
+            )
+
+            "resources/templates/list" -> JsonRpcResponse(
+                id = request.id,
+                result = buildJsonObject {
+                    put("resourceTemplates", buildJsonArray {})
+                }
+            )
+
+            "logging/setLevel" -> JsonRpcResponse(id = request.id, result = buildJsonObject {})
+
             "tools/list" -> JsonRpcResponse(
                 id = request.id,
                 result = buildJsonObject {
@@ -449,14 +850,14 @@ class McpSseServer(
             )
 
             "tools/call" -> {
-                val name = request.params?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val name = (request.params?.get("name") as? JsonPrimitive)?.contentOrNull.orEmpty()
                 if (name.isBlank()) {
                     return JsonRpcResponse(
                         id = request.id,
                         error = JsonRpcError(code = -32602, message = "Invalid params: missing tool name")
                     )
                 }
-                val args = request.params?.get("arguments")?.jsonObject ?: JsonObject(emptyMap())
+                val args = (request.params?.get("arguments") as? JsonObject) ?: JsonObject(emptyMap())
                 val toolResult = executeTool(name, args)
                 JsonRpcResponse(
                     id = request.id,
@@ -1630,5 +2031,8 @@ class McpSseServer(
 
     companion object {
         private const val MAX_RESULTS = 200
+        private const val SSE_HEARTBEAT_INTERVAL_MS = 15_000L
+        private const val STREAMABLE_SESSION_IDLE_MS = 1_800_000L
     }
 }
+

@@ -16,6 +16,8 @@ import androidx.core.app.NotificationCompat
 import com.hyperresearch.android.HyperresearchApplication
 import com.hyperresearch.android.MainActivity
 import com.hyperresearch.android.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Foreground Android Service keeping the embedded Ktor CIO dual-transport MCP Server
@@ -32,12 +34,14 @@ class McpForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as HyperresearchApplication
         val action = intent?.action ?: ACTION_START
-        val port = intent?.getIntExtra(EXTRA_PORT, app.settingsRepository.settings.value.mcpPort)
-            ?: app.settingsRepository.settings.value.mcpPort
+        val port = (intent?.getIntExtra(EXTRA_PORT, app.settingsRepository.settings.value.mcpPort)
+            ?: app.settingsRepository.settings.value.mcpPort).coerceIn(1024, 65535)
 
         when (action) {
             ACTION_STOP -> {
-                app.mcpServer.stop()
+                app.applicationScope.launch(Dispatchers.IO) {
+                    app.mcpServer.stop()
+                }
                 releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -57,13 +61,20 @@ class McpForegroundService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
                 acquireLocks()
-                app.mcpServer.start(port)
+                app.applicationScope.launch(Dispatchers.IO) {
+                    app.mcpServer.start(port)
+                }
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        (application as? HyperresearchApplication)?.let { safeApp ->
+            safeApp.applicationScope.launch(Dispatchers.IO) {
+                safeApp.mcpServer.stop()
+            }
+        }
         releaseLocks()
         super.onDestroy()
     }
@@ -172,7 +183,7 @@ class McpForegroundService : Service() {
             val intent = Intent(context, McpForegroundService::class.java).apply {
                 action = ACTION_STOP
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }
