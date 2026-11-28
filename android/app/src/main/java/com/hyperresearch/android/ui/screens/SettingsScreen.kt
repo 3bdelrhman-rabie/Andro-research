@@ -57,8 +57,8 @@ private enum class SettingsInfoTopic(val title: String, val body: String) {
         body = "Optional API keys for Tavily, Brave Search, and Serper.dev widen discovery beyond peer-reviewed academic repositories."
     ),
     ACADEMIC(
-        title = "Free Academic APIs",
-        body = "OpenAlex, Crossref, PubMed E-utilities, and arXiv work without paid keys. Adding a polite email unlocks higher OpenAlex and Crossref rate limits."
+        title = "Academic & OA APIs",
+        body = "OpenAlex, Crossref, PubMed, arXiv, Unpaywall, and Europe PMC work without paid keys. Adding a polite email unlocks higher rate limits; CORE and Semantic Scholar keys optionally expand open-access full-text recovery and citation metadata."
     )
 }
 
@@ -238,6 +238,26 @@ fun SettingsScreen(
                         value = draft.academicPoliteEmail,
                         onValueChange = { draft = draft.copy(academicPoliteEmail = it) },
                         label = { Text("Polite Email", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                    )
+                    OutlinedTextField(
+                        value = draft.coreApiKey,
+                        onValueChange = { draft = draft.copy(coreApiKey = it) },
+                        label = { Text("CORE Key (Optional)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp)
+                    )
+                    OutlinedTextField(
+                        value = draft.semanticScholarApiKey,
+                        onValueChange = { draft = draft.copy(semanticScholarApiKey = it) },
+                        label = { Text("Semantic Scholar Key", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()

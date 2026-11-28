@@ -77,7 +77,14 @@ data class SourceEntity(
     val summary: String = "",
     val rawBody: String = "",
     val untrustedWrappedBody: String = "",
-    val fetchedAtEpochMs: Long
+    val fetchedAtEpochMs: Long,
+    val independenceScore: Double = 1.0,
+    val parentSourceId: String? = null,
+    val oaUrl: String? = null,
+    val oaSource: String? = null,
+    val oaVersion: String? = null,
+    val oaRecoveryKind: String? = null,
+    val citationCount: Int? = null
 )
 
 @Entity(
@@ -104,6 +111,40 @@ data class ExtractedQuoteEntity(
     val sourceId: String,
     val quoteText: String,
     val claimContext: String,
+    val verifiedInSource: Boolean = true,
+    val createdAtEpochMs: Long
+)
+
+@Entity(
+    tableName = "claims",
+    foreignKeys = [
+        ForeignKey(
+            entity = InvestigationEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["investigationId"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = SourceEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["sourceId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("investigationId"), Index("sourceId")]
+)
+data class ClaimEntity(
+    @PrimaryKey val id: String,
+    val investigationId: String,
+    val sourceId: String,
+    val claim: String,
+    val quotedSupport: String = "",
+    val numbersJson: String = "[]",
+    val confidence: String = "medium",
+    val evidenceType: String = "empirical",
+    val stanceTarget: String = "",
+    val stance: String = "neutral",
+    val scopeConditions: String = "",
     val verifiedInSource: Boolean = true,
     val createdAtEpochMs: Long
 )

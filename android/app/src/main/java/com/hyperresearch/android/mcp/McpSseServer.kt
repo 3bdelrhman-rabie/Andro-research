@@ -6,10 +6,13 @@ import com.hyperresearch.android.data.local.VaultNoteEntity
 import com.hyperresearch.android.data.repository.VaultRepository
 import com.hyperresearch.android.data.settings.SettingsRepository
 import com.hyperresearch.android.engine.CiteChecker
+import com.hyperresearch.android.engine.IndependenceAuditor
 import com.hyperresearch.android.engine.Modality
 import com.hyperresearch.android.engine.PipelineTier
 import com.hyperresearch.android.engine.ResearchPipelineEngine
+import com.hyperresearch.android.engine.VaultGraphRanker
 import com.hyperresearch.android.network.ContentExtractor
+import com.hyperresearch.android.security.WikiLinkParser
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -542,9 +545,9 @@ class McpSseServer(
                     sourceUrl = src.url,
                     doi = src.doi,
                     venue = src.venue,
-                    citationCount = 0,
+                    citationCount = src.citationCount ?: 0,
                     isRetracted = src.isRetracted,
-                    oaVersion = "",
+                    oaVersion = src.oaVersion.orEmpty(),
                     wordCount = countWords(bodyText),
                     body = bodyText,
                     createdAtEpochMs = src.fetchedAtEpochMs,
@@ -746,12 +749,24 @@ class McpSseServer(
         if (noteId.isBlank()) {
             return ToolCallResult("""{"error":"note_id is required"}""", isError = true)
         }
-        val wikiRegex = Regex("""\[\[([^\]|]+)(?:\|[^\]]*)?\]\]""")
+        val notes = collectAllNotes()
+        val targetNote = notes.firstOrNull { it.id == noteId }
+        val targetTitleLower = targetNote?.title?.trim()?.lowercase()
+
         val backlinks = buildJsonArray {
-            collectAllNotes().forEach { note ->
-                note.body.lines().forEachIndexed { idx, line ->
-                    val refs = wikiRegex.findAll(line).map { it.groupValues[1].trim() }.toList()
-                    if (refs.any { it == noteId }) {
+            notes.forEach { note ->
+                if (note.id == noteId) return@forEach
+                val fencedStripped = WikiLinkParser.stripFencedBlocks(note.body)
+                fencedStripped.lines().forEachIndexed { idx, line ->
+                    val codeSafeLine = WikiLinkParser.stripInlineCode(line, keepLength = true)
+                    val refs = WikiLinkParser.WIKI_LINK_RE.findAll(codeSafeLine)
+                        .map { it.groupValues[1].trim() }
+                        .filter { WikiLinkParser.isValidWikiLinkTarget(it) }
+                        .toList()
+                    val hits = refs.any { ref ->
+                        ref == noteId || (targetTitleLower != null && ref.lowercase() == targetTitleLower)
+                    }
+                    if (hits) {
                         add(buildJsonObject {
                             put("source_id", note.id)
                             put("title", note.title)
@@ -772,29 +787,40 @@ class McpSseServer(
 
     private suspend fun handleGetHubs(args: JsonObject): ToolCallResult {
         val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: 20).coerceIn(1, MAX_RESULTS)
-        val notes = collectAllNotes()
-        val byId = notes.associateBy { it.id }
-        val wikiRegex = Regex("""\[\[([^\]|]+)(?:\|[^\]]*)?\]\]""")
-        val inboundCounts = mutableMapOf<String, Int>()
-        notes.forEach { note ->
-            wikiRegex.findAll(note.body).forEach { m ->
-                val target = m.groupValues[1].trim()
-                if (byId.containsKey(target)) {
-                    inboundCounts[target] = (inboundCounts[target] ?: 0) + 1
-                }
-            }
+        val notes = collectAllNotes().map { n ->
+            VaultNoteEntity(
+                id = n.id,
+                title = n.title,
+                body = n.body,
+                status = n.status,
+                noteType = n.noteType,
+                tagsCsv = n.tags.joinToString(","),
+                parent = n.parent,
+                summary = n.summary,
+                sourceUrl = n.sourceUrl,
+                doi = n.doi,
+                venue = n.venue,
+                citationCount = n.citationCount,
+                isRetracted = n.isRetracted,
+                oaVersion = n.oaVersion,
+                wordCount = n.wordCount,
+                createdAtEpochMs = n.createdAtEpochMs,
+                updatedAtEpochMs = n.updatedAtEpochMs
+            )
         }
+        val ranked = VaultGraphRanker.rankVaultNotes(notes)
+            .filter { it.inboundLinks > 0 || it.rank > 0.0 }
+            .take(limit)
+
         val payload = buildJsonArray {
-            inboundCounts.entries
-                .sortedByDescending { it.value }
-                .take(limit)
-                .forEach { (id, count) ->
-                    add(buildJsonObject {
-                        put("id", id)
-                        put("title", byId[id]?.title ?: id)
-                        put("inbound_links", count)
-                    })
-                }
+            ranked.forEach { hub ->
+                add(buildJsonObject {
+                    put("id", hub.noteId)
+                    put("title", hub.title)
+                    put("rank", hub.rank)
+                    put("inbound_links", hub.inboundLinks)
+                })
+            }
         }.toString()
         return ToolCallResult(payload)
     }
@@ -802,18 +828,22 @@ class McpSseServer(
     private suspend fun handleVaultStatus(): ToolCallResult {
         val notes = collectAllNotes()
         val byId = notes.associateBy { it.id }
+        val byTitleLower = notes.mapNotNull { n ->
+            n.title.trim().lowercase().takeIf { it.isNotEmpty() }?.let { it to n.id }
+        }.toMap()
         val byStatus = notes.groupingBy { it.status }.eachCount()
         val tagCounts = mutableMapOf<String, Int>()
         notes.forEach { n ->
             n.tags.forEach { t -> tagCounts[t] = (tagCounts[t] ?: 0) + 1 }
         }
-        val wikiRegex = Regex("""\[\[([^\]|]+)(?:\|[^\]]*)?\]\]""")
         var totalLinks = 0
         var brokenLinks = 0
         notes.forEach { n ->
-            wikiRegex.findAll(n.body).forEach { m ->
+            val refs = WikiLinkParser.extractValidWikiLinks(n.body, deduplicate = false)
+            refs.forEach { target ->
                 totalLinks++
-                if (!byId.containsKey(m.groupValues[1].trim())) brokenLinks++
+                val resolved = byId.containsKey(target) || byTitleLower.containsKey(target.lowercase())
+                if (!resolved) brokenLinks++
             }
         }
         val totalWords = notes.sumOf { it.wordCount }
@@ -844,21 +874,41 @@ class McpSseServer(
 
     private suspend fun handleLintVault(args: JsonObject): ToolCallResult {
         val rule = args["rule"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val rules = if (rule.isNotEmpty()) listOf(rule) else listOf("missing-tags", "missing-summary", "broken-links", "orphaned-notes")
+        val allRules = listOf(
+            "missing-tags",
+            "missing-title",
+            "missing-summary",
+            "empty-notes",
+            "broken-links",
+            "orphaned-notes",
+            "retracted-citations"
+        )
+        val rules = if (rule.isNotEmpty()) listOf(rule) else allRules
         val notes = collectAllNotes()
         val byId = notes.associateBy { it.id }
-        val wikiRegex = Regex("""\[\[([^\]|]+)(?:\|[^\]]*)?\]\]""")
+        val byTitleLower = notes.mapNotNull { n ->
+            n.title.trim().lowercase().takeIf { it.isNotEmpty() }?.let { it to n }
+        }.toMap()
 
         val inboundTargets = mutableSetOf<String>()
         val outboundSources = mutableSetOf<String>()
         val issues = mutableListOf<JsonObject>()
 
         notes.forEach { n ->
-            wikiRegex.findAll(n.body).forEach { m ->
-                val target = m.groupValues[1].trim()
+            val refs = WikiLinkParser.extractValidWikiLinks(n.body, deduplicate = true)
+            refs.forEach { target ->
                 outboundSources += n.id
-                if (byId.containsKey(target)) {
-                    inboundTargets += target
+                val targetNote = byId[target] ?: byTitleLower[target.lowercase()]
+                if (targetNote != null) {
+                    inboundTargets += targetNote.id
+                    if ("retracted-citations" in rules && targetNote.isRetracted) {
+                        issues += buildJsonObject {
+                            put("rule", "retracted-citations")
+                            put("severity", "warning")
+                            put("note_id", n.id)
+                            put("message", "Links to retracted source [[$target]]")
+                        }
+                    }
                 } else if ("broken-links" in rules) {
                     issues += buildJsonObject {
                         put("rule", "broken-links")
@@ -871,7 +921,24 @@ class McpSseServer(
         }
 
         notes.forEach { n ->
-            if ("missing-tags" in rules && n.tags.isEmpty()) {
+            val isReport = n.id.startsWith("final_report_")
+            if ("missing-title" in rules && n.title.isBlank()) {
+                issues += buildJsonObject {
+                    put("rule", "missing-title")
+                    put("severity", "warning")
+                    put("note_id", n.id)
+                    put("message", "Missing title")
+                }
+            }
+            if ("empty-notes" in rules && (n.body.isBlank() || n.wordCount == 0)) {
+                issues += buildJsonObject {
+                    put("rule", "empty-notes")
+                    put("severity", "warning")
+                    put("note_id", n.id)
+                    put("message", "Empty note body")
+                }
+            }
+            if ("missing-tags" in rules && !isReport && n.tags.isEmpty()) {
                 issues += buildJsonObject {
                     put("rule", "missing-tags")
                     put("severity", "warning")
@@ -879,7 +946,7 @@ class McpSseServer(
                     put("message", "No tags")
                 }
             }
-            if ("missing-summary" in rules && !n.id.startsWith("final_report_") && n.summary.isBlank()) {
+            if ("missing-summary" in rules && !isReport && n.summary.isBlank()) {
                 issues += buildJsonObject {
                     put("rule", "missing-summary")
                     put("severity", "warning")
@@ -887,7 +954,15 @@ class McpSseServer(
                     put("message", "No summary")
                 }
             }
-            if ("orphaned-notes" in rules && n.id !in inboundTargets && n.id !in outboundSources) {
+            if ("retracted-citations" in rules && n.isRetracted) {
+                issues += buildJsonObject {
+                    put("rule", "retracted-citations")
+                    put("severity", "warning")
+                    put("note_id", n.id)
+                    put("message", "Source marked retracted")
+                }
+            }
+            if ("orphaned-notes" in rules && !isReport && n.id !in inboundTargets && n.id !in outboundSources) {
                 issues += buildJsonObject {
                     put("rule", "orphaned-notes")
                     put("severity", "info")
@@ -911,21 +986,28 @@ class McpSseServer(
         if (url.isBlank()) {
             return ToolCallResult("""{"error":"url is required"}""", isError = true)
         }
+        val canonicalTarget = IndependenceAuditor.canonicalUrl(url)
         val existing = vaultRepository.getSourceByUrl(url)
+            ?: vaultRepository.getAllSources(limit = 500).firstOrNull {
+                IndependenceAuditor.canonicalUrl(it.url) == canonicalTarget
+            }
         return if (existing != null) {
             val payload = buildJsonObject {
                 put("exists", true)
                 put("url", existing.url)
+                put("canonical_url", canonicalTarget)
                 put("note_id", existing.id)
                 put("domain", extractDomain(existing.url))
                 put("fetched_at", existing.fetchedAtEpochMs)
                 put("provider", existing.provider)
+                existing.oaVersion?.let { put("oa_version", it) }
             }.toString()
             ToolCallResult(payload)
         } else {
             val payload = buildJsonObject {
                 put("exists", false)
                 put("url", url)
+                put("canonical_url", canonicalTarget)
             }.toString()
             ToolCallResult(payload)
         }
@@ -950,6 +1032,8 @@ class McpSseServer(
                     put("fetched_at", src.fetchedAtEpochMs)
                     put("provider", src.provider)
                     put("status", if (src.isRetracted) "retracted" else "active")
+                    src.oaVersion?.let { put("oa_version", it) }
+                    put("independence_score", src.independenceScore)
                 })
             }
         }.toString()
@@ -961,20 +1045,27 @@ class McpSseServer(
         if (url.isBlank()) {
             return ToolCallResult("""{"ok":false,"error":"url is required","error_code":"INVALID_URL"}""", isError = true)
         }
-        if (vaultRepository.getSourceByUrl(url) != null) {
+        val canonicalTarget = IndependenceAuditor.canonicalUrl(url)
+        val duplicateByUrl = vaultRepository.getSourceByUrl(url)
+            ?: vaultRepository.getAllSources(limit = 500).firstOrNull {
+                IndependenceAuditor.canonicalUrl(it.url) == canonicalTarget
+            }
+        if (duplicateByUrl != null) {
             return ToolCallResult(
-                """{"ok":false,"error":"URL already exists in vault: $url","error_code":"DUPLICATE_URL"}""",
+                """{"ok":false,"error":"URL already exists in vault: ${duplicateByUrl.url}","error_code":"DUPLICATE_URL","note_id":"${duplicateByUrl.id}"}""",
                 isError = true
             )
         }
         val tags = splitCsv(args["tags"]?.jsonPrimitive?.contentOrNull.orEmpty())
         val provider = args["provider"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifBlank { "mcp-fetch" }
 
-        val extracted = contentExtractor.fetchAndExtract(url)
-            ?: return ToolCallResult(
-                """{"ok":false,"error":"Failed to fetch or extract public HTTP/HTTPS content from $url","error_code":"FETCH_ERROR"}""",
-                isError = true
-            )
+        val extracted = contentExtractor.fetchAndExtract(
+            rawUrl = url,
+            settings = settingsRepository.settings.value
+        ) ?: return ToolCallResult(
+            """{"ok":false,"error":"Failed to fetch or extract public HTTP/HTTPS content from $url","error_code":"FETCH_ERROR"}""",
+            isError = true
+        )
 
         val now = System.currentTimeMillis()
         val noteId = allocateUniqueNoteId(extracted.title.ifBlank { extractDomain(url) })
@@ -994,7 +1085,11 @@ class McpSseServer(
             summary = summary,
             rawBody = extracted.rawText,
             untrustedWrappedBody = extracted.wrappedForLlm,
-            fetchedAtEpochMs = now
+            fetchedAtEpochMs = now,
+            oaUrl = extracted.oaUrl,
+            oaSource = extracted.oaSource,
+            oaVersion = extracted.oaVersion,
+            oaRecoveryKind = extracted.oaRecoveryKind
         )
         vaultRepository.saveSources(listOf(source))
 
@@ -1009,6 +1104,7 @@ class McpSseServer(
             summary = summary,
             sourceUrl = extracted.url,
             doi = extracted.detectedDoi,
+            oaVersion = extracted.oaVersion.orEmpty(),
             wordCount = countWords(extracted.rawText),
             createdAtEpochMs = now,
             updatedAtEpochMs = now
@@ -1021,10 +1117,19 @@ class McpSseServer(
                 put("note_id", noteId)
                 put("title", extracted.title)
                 put("url", extracted.url)
+                put("canonical_url", canonicalTarget)
                 put("path", "research/notes/$noteId.md")
                 extracted.detectedDoi?.let { put("doi", it) }
                 put("content_type", extracted.contentType)
                 put("word_count", note.wordCount)
+                if (extracted.oaUrl != null) {
+                    put("oa", buildJsonObject {
+                        put("url", extracted.oaUrl)
+                        extracted.oaSource?.let { put("source", it) }
+                        extracted.oaVersion?.let { put("version", it) }
+                        extracted.oaRecoveryKind?.let { put("recovery_kind", it) }
+                    })
+                }
             })
         }.toString()
         return ToolCallResult(payload)
@@ -1227,7 +1332,8 @@ class McpSseServer(
             ?: return ToolCallResult("""{"error":"No synthesized report found for $investigationId"}""", isError = true)
         val sources = vaultRepository.getSources(investigationId)
         val quotes = vaultRepository.getQuotes(investigationId)
-        val findings = CiteChecker.verifyCitations(report.markdownContent, sources, quotes)
+        val claims = vaultRepository.getClaims(investigationId)
+        val findings = CiteChecker.verifyCitations(report.markdownContent, sources, quotes, claims)
         val summary = buildJsonObject {
             put("investigation_id", investigationId)
             put("total_bindings", findings.size)
@@ -1366,9 +1472,9 @@ class McpSseServer(
         ))
         add(toolSchema(
             name = "lint_vault",
-            description = "Run health checks on the vault (missing-tags, missing-summary, broken-links, orphaned-notes).",
+            description = "Run health checks on the vault (missing-tags, missing-title, missing-summary, empty-notes, broken-links, orphaned-notes, retracted-citations).",
             properties = buildJsonObject {
-                put("rule", propEnum("Specific rule to check (omit or empty for all)", listOf("", "missing-tags", "missing-summary", "broken-links", "orphaned-notes")))
+                put("rule", propEnum("Specific rule to check (omit or empty for all)", listOf("", "missing-tags", "missing-title", "missing-summary", "empty-notes", "broken-links", "orphaned-notes", "retracted-citations")))
             },
             required = emptyList()
         ))

@@ -1,5 +1,6 @@
 package com.hyperresearch.android.data.repository
 
+import com.hyperresearch.android.data.local.ClaimEntity
 import com.hyperresearch.android.data.local.ContradictionEntity
 import com.hyperresearch.android.data.local.ExtractedQuoteEntity
 import com.hyperresearch.android.data.local.FinalReportEntity
@@ -19,11 +20,14 @@ class VaultRepository(private val dao: HyperresearchDao) {
         dao.observeSources(investigationId)
     fun observeQuotes(investigationId: String): Flow<List<ExtractedQuoteEntity>> =
         dao.observeQuotes(investigationId)
+    fun observeClaims(investigationId: String): Flow<List<ClaimEntity>> =
+        dao.observeClaims(investigationId)
     fun observeContradictions(investigationId: String): Flow<List<ContradictionEntity>> =
         dao.observeContradictions(investigationId)
     fun observeAllReports(): Flow<List<FinalReportEntity>> = dao.observeAllReports()
     fun observeReport(investigationId: String): Flow<FinalReportEntity?> =
         dao.observeReport(investigationId)
+    fun observeAllNotes(): Flow<List<VaultNoteEntity>> = dao.observeAllNotes()
     fun observeMcpLogs(): Flow<List<McpConnectionLogEntity>> = dao.observeMcpLogs()
 
     suspend fun getInvestigation(id: String): InvestigationEntity? = dao.getInvestigation(id)
@@ -43,6 +47,10 @@ class VaultRepository(private val dao: HyperresearchDao) {
     suspend fun saveQuotes(quotes: List<ExtractedQuoteEntity>) = dao.upsertQuotes(quotes)
     suspend fun getQuotes(investigationId: String): List<ExtractedQuoteEntity> =
         dao.getQuotesForInvestigation(investigationId)
+
+    suspend fun saveClaims(claims: List<ClaimEntity>) = dao.upsertClaims(claims)
+    suspend fun getClaims(investigationId: String): List<ClaimEntity> =
+        dao.getClaimsForInvestigation(investigationId)
 
     suspend fun saveContradictions(contradictions: List<ContradictionEntity>) =
         dao.upsertContradictions(contradictions)

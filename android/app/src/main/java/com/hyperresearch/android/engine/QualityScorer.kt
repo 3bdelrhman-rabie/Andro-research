@@ -1,64 +1,150 @@
 package com.hyperresearch.android.engine
 
+import com.hyperresearch.android.data.local.SourceEntity
 import kotlin.math.ln
+import kotlin.math.roundToInt
 
 /**
- * Source quality composite scoring matching hyperresearch/core/quality.py:
- * - tier_weight (0.35)
- * - utility_score / 18.0 (0.20)
- * - authority_score (0.25)
- * - centrality_score (0.20)
- * Retracted sources floor to 0.05 regardless of authority or citation count.
+ * Port of hyperresearch `core/quality.py` + `core/scholar.py` quality scoring.
+ *
+ * Weighted components (when present; missing authority/centrality renormalizes active weights):
+ * - source_tier * 0.35
+ * - utility_score * 0.30
+ * - authority_score * 0.25 (vault-relative log1p(citation_count) percentile across DOI/citation-bearing sources)
+ * - centrality_score * 0.10 (PageRank centrality in vault link graph)
+ * Retracted works are floored at `RETRACTED_FLOOR = 0.05`.
  */
 object QualityScorer {
-    private const val W_TIER = 0.35
-    private const val W_UTILITY = 0.20
-    private const val W_AUTHORITY = 0.25
-    private const val W_CENTRALITY = 0.20
     const val RETRACTED_FLOOR = 0.05
 
-    fun computeAuthorityScore(citationCount: Int?): Double {
-        if (citationCount == null || citationCount <= 0) return 0.5
-        // Smooth log saturation matching scholarly authority scaling: log10(1 + cites) / 4 clamped [0.1, 1.0]
-        val scaled = ln(1.0 + citationCount.toDouble()) / ln(10001.0)
-        return scaled.coerceIn(0.10, 1.0)
+    fun tierToNumeric(tier: String?): Double = when (tier?.trim()?.lowercase()) {
+        "primary" -> 1.0
+        "secondary" -> 0.6
+        "commentary" -> 0.3
+        else -> 0.5
     }
 
-    fun computeQualityScore(
-        sourceTier: SourceTier,
-        utilityScore: Int?,
+    /**
+     * Legacy/direct single-source helper retained for unit-test compatibility.
+     */
+    fun computeAuthorityScore(citationCount: Int?): Double {
+        if (citationCount == null || citationCount <= 0) return if (citationCount == 0) 0.0 else 0.5
+        val logVal = ln(1.0 + citationCount.toDouble())
+        val norm = ln(1.0 + 10_000.0)
+        return (logVal / norm).coerceIn(0.0, 1.0)
+    }
+
+    /**
+     * Exact port of `core/quality.py:compute_authority_scores`:
+     * Vault-relative percentile of `log1p(citation_count)` across all sources that report citations.
+     * Sources without `citationCount` get `null` so `computeQualityScoreRenormalized` skips authority
+     * weight instead of substituting a fake 0.5 prior.
+     */
+    fun computeVaultAuthorityScores(sources: List<SourceEntity>): Map<String, Double?> {
+        val withCounts = sources.filter { it.citationCount != null && it.citationCount >= 0 }
+        if (withCounts.isEmpty()) return sources.associate { it.id to null }
+
+        val logs = withCounts.associate { it.id to ln(1.0 + it.citationCount!!.toDouble()) }
+        val sortedLogs = logs.values.sorted()
+        val n = sortedLogs.size
+
+        val result = HashMap<String, Double?>(sources.size)
+        for (src in sources) {
+            val l = logs[src.id]
+            if (l == null) {
+                result[src.id] = null
+            } else if (n == 1) {
+                result[src.id] = if (src.citationCount!! > 0) 1.0 else 0.0
+            } else {
+                // Percentile rank (average tie position / (n - 1)) matching Python quality.py
+                var below = 0
+                var equal = 0
+                for (v in sortedLogs) {
+                    if (v < l) below++ else if (v == l) equal++
+                }
+                val avgRank = below + (equal - 1) / 2.0
+                result[src.id] = (avgRank / (n - 1).toDouble()).coerceIn(0.0, 1.0)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Exact weighted composite score with renormalization over non-null components.
+     */
+    fun computeQualityScoreRenormalized(
+        sourceTier: String?,
+        utilityScore: Double?,
         authorityScore: Double?,
         centralityScore: Double?,
         isRetracted: Boolean
     ): Double {
-        if (isRetracted) return RETRACTED_FLOOR
-
         var weightedSum = 0.0
-        var totalWeight = 0.0
+        var activeWeight = 0.0
 
-        weightedSum += W_TIER * sourceTier.weight
-        totalWeight += W_TIER
+        val tierScore = tierToNumeric(sourceTier)
+        weightedSum += tierScore * 0.35
+        activeWeight += 0.35
 
-        if (utilityScore != null && utilityScore >= 0) {
-            val normalizedUtility = (utilityScore.toDouble() / 18.0).coerceIn(0.0, 1.0)
-            weightedSum += W_UTILITY * normalizedUtility
-            totalWeight += W_UTILITY
+        if (utilityScore != null) {
+            weightedSum += utilityScore.coerceIn(0.0, 1.0) * 0.30
+            activeWeight += 0.30
         }
-
         if (authorityScore != null) {
-            weightedSum += W_AUTHORITY * authorityScore.coerceIn(0.0, 1.0)
-            totalWeight += W_AUTHORITY
+            weightedSum += authorityScore.coerceIn(0.0, 1.0) * 0.25
+            activeWeight += 0.25
         }
-
         if (centralityScore != null) {
-            weightedSum += W_CENTRALITY * centralityScore.coerceIn(0.0, 1.0)
-            totalWeight += W_CENTRALITY
+            weightedSum += centralityScore.coerceIn(0.0, 1.0) * 0.10
+            activeWeight += 0.10
         }
 
-        return if (totalWeight > 0.0) {
-            (weightedSum / totalWeight).coerceIn(0.0, 1.0)
-        } else {
-            sourceTier.weight
+        val raw = if (activeWeight > 0.0) weightedSum / activeWeight else 0.5
+        val rounded = (raw * 1000.0).roundToInt() / 1000.0
+        return if (isRetracted) minOf(rounded, RETRACTED_FLOOR) else rounded
+    }
+
+    /**
+     * Signature preserved for backward compatibility with existing callers/tests.
+     */
+    fun computeQualityScore(
+        sourceTier: String?,
+        utilityScore: Double,
+        authorityScore: Double,
+        centralityScore: Double,
+        isRetracted: Boolean
+    ): Double = computeQualityScoreRenormalized(
+        sourceTier = sourceTier,
+        utilityScore = utilityScore,
+        authorityScore = authorityScore,
+        centralityScore = centralityScore,
+        isRetracted = isRetracted
+    )
+
+    /**
+     * Recompute quality scores for an entire investigation corpus using vault-relative citation percentiles
+     * and computed graph centrality ranks.
+     */
+    fun recomputeCorpusScores(
+        sources: List<SourceEntity>,
+        centralityBySourceId: Map<String, Double> = emptyMap()
+    ): List<SourceEntity> {
+        val authorities = computeVaultAuthorityScores(sources)
+        return sources.map { src ->
+            val auth = authorities[src.id]
+            val cent = centralityBySourceId[src.id]
+            val quality = computeQualityScoreRenormalized(
+                sourceTier = src.sourceTier,
+                utilityScore = src.utilityScore,
+                authorityScore = auth,
+                centralityScore = cent,
+                isRetracted = src.isRetracted
+            )
+            src.copy(
+                authorityScore = auth ?: 0.5,
+                centralityScore = cent ?: 0.0,
+                qualityScore = quality
+            )
         }
     }
 }

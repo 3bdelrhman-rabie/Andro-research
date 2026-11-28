@@ -28,7 +28,9 @@ data class AppSettings(
     val enablePubMed: Boolean = true,
     val enableArxiv: Boolean = true,
     val academicPoliteEmail: String = "",
-    val mcpPort: Int = 8080
+    val mcpPort: Int = 8080,
+    val coreApiKey: String = "",
+    val semanticScholarApiKey: String = ""
 )
 
 class SettingsRepository(context: Context) {
@@ -69,7 +71,9 @@ class SettingsRepository(context: Context) {
             enablePubMed = prefs.getBoolean("enable_pubmed", true),
             enableArxiv = prefs.getBoolean("enable_arxiv", true),
             academicPoliteEmail = prefs.getString("academic_email", "") ?: "",
-            mcpPort = prefs.getInt("mcp_port", 8080).coerceIn(1024, 65535)
+            mcpPort = prefs.getInt("mcp_port", 8080).coerceIn(1024, 65535),
+            coreApiKey = prefs.getString("core_api_key", "") ?: "",
+            semanticScholarApiKey = prefs.getString("s2_api_key", "") ?: ""
         )
     }
 
@@ -89,6 +93,8 @@ class SettingsRepository(context: Context) {
             .putBoolean("enable_arxiv", updated.enableArxiv)
             .putString("academic_email", updated.academicPoliteEmail)
             .putInt("mcp_port", updated.mcpPort.coerceIn(1024, 65535))
+            .putString("core_api_key", updated.coreApiKey)
+            .putString("s2_api_key", updated.semanticScholarApiKey)
             .apply()
         _settings.value = updated
     }

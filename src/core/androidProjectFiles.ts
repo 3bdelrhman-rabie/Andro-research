@@ -7,9 +7,12 @@ import networkSecurityConfig from '../../android/app/src/main/res/xml/network_se
 import themesXml from '../../android/app/src/main/res/values/themes.xml?raw';
 
 import untrustedSourceFenceKt from '../../android/app/src/main/java/com/hyperresearch/android/security/UntrustedSourceFence.kt?raw';
+import wikiLinkParserKt from '../../android/app/src/main/java/com/hyperresearch/android/security/WikiLinkParser.kt?raw';
 import pipelineModelsKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/PipelineModels.kt?raw';
 import qualityScorerKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/QualityScorer.kt?raw';
 import sourceDeduplicatorKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/SourceDeduplicator.kt?raw';
+import independenceAuditorKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/IndependenceAuditor.kt?raw';
+import vaultGraphRankerKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/VaultGraphRanker.kt?raw';
 import citeCheckerKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/CiteChecker.kt?raw';
 import shipGateValidatorKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/ShipGateValidator.kt?raw';
 import researchPipelineEngineKt from '../../android/app/src/main/java/com/hyperresearch/android/engine/ResearchPipelineEngine.kt?raw';
@@ -22,6 +25,7 @@ import vaultMarkdownExporterKt from '../../android/app/src/main/java/com/hyperre
 import settingsRepositoryKt from '../../android/app/src/main/java/com/hyperresearch/android/data/settings/SettingsRepository.kt?raw';
 
 import academicSearchClientKt from '../../android/app/src/main/java/com/hyperresearch/android/network/AcademicSearchClient.kt?raw';
+import oaRecoveryClientKt from '../../android/app/src/main/java/com/hyperresearch/android/network/OaRecoveryClient.kt?raw';
 import webSearchClientKt from '../../android/app/src/main/java/com/hyperresearch/android/network/WebSearchClient.kt?raw';
 import contentExtractorKt from '../../android/app/src/main/java/com/hyperresearch/android/network/ContentExtractor.kt?raw';
 import llmClientKt from '../../android/app/src/main/java/com/hyperresearch/android/network/LlmClient.kt?raw';
@@ -42,6 +46,9 @@ import untrustedTestKt from '../../android/app/src/test/java/com/hyperresearch/a
 import qualityTestKt from '../../android/app/src/test/java/com/hyperresearch/android/QualityScorerTest.kt?raw';
 import citeCheckTestKt from '../../android/app/src/test/java/com/hyperresearch/android/CiteCheckerTest.kt?raw';
 import pipelineTierTestKt from '../../android/app/src/test/java/com/hyperresearch/android/PipelineTierTest.kt?raw';
+import wikiLinkGraphTestKt from '../../android/app/src/test/java/com/hyperresearch/android/WikiLinkGraphTest.kt?raw';
+import shipGateValidatorTestKt from '../../android/app/src/test/java/com/hyperresearch/android/ShipGateValidatorTest.kt?raw';
+import independenceAuditorTestKt from '../../android/app/src/test/java/com/hyperresearch/android/IndependenceAuditorTest.kt?raw';
 
 export interface AndroidSourceFile {
   path: string;
@@ -66,6 +73,8 @@ export const ANDROID_PROJECT_FILES: AndroidSourceFile[] = [
   { path: 'android/app/src/main/java/com/hyperresearch/android/engine/PipelineModels.kt', category: '16-Step Pipeline Engine', content: pipelineModelsKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/engine/QualityScorer.kt', category: '16-Step Pipeline Engine', content: qualityScorerKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/engine/SourceDeduplicator.kt', category: '16-Step Pipeline Engine', content: sourceDeduplicatorKt },
+  { path: 'android/app/src/main/java/com/hyperresearch/android/engine/IndependenceAuditor.kt', category: '16-Step Pipeline Engine', content: independenceAuditorKt },
+  { path: 'android/app/src/main/java/com/hyperresearch/android/engine/VaultGraphRanker.kt', category: '16-Step Pipeline Engine', content: vaultGraphRankerKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/engine/CiteChecker.kt', category: '16-Step Pipeline Engine', content: citeCheckerKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/engine/ShipGateValidator.kt', category: '16-Step Pipeline Engine', content: shipGateValidatorKt },
 
@@ -77,7 +86,9 @@ export const ANDROID_PROJECT_FILES: AndroidSourceFile[] = [
   { path: 'android/app/src/main/java/com/hyperresearch/android/data/settings/SettingsRepository.kt', category: 'Room Vault & Settings', content: settingsRepositoryKt },
 
   { path: 'android/app/src/main/java/com/hyperresearch/android/security/UntrustedSourceFence.kt', category: 'Network & Security', content: untrustedSourceFenceKt },
+  { path: 'android/app/src/main/java/com/hyperresearch/android/security/WikiLinkParser.kt', category: 'Network & Security', content: wikiLinkParserKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/network/AcademicSearchClient.kt', category: 'Network & Security', content: academicSearchClientKt },
+  { path: 'android/app/src/main/java/com/hyperresearch/android/network/OaRecoveryClient.kt', category: 'Network & Security', content: oaRecoveryClientKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/network/WebSearchClient.kt', category: 'Network & Security', content: webSearchClientKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/network/ContentExtractor.kt', category: 'Network & Security', content: contentExtractorKt },
   { path: 'android/app/src/main/java/com/hyperresearch/android/network/LlmClient.kt', category: 'Network & Security', content: llmClientKt },
@@ -94,4 +105,7 @@ export const ANDROID_PROJECT_FILES: AndroidSourceFile[] = [
   { path: 'android/app/src/test/java/com/hyperresearch/android/QualityScorerTest.kt', category: 'Unit Tests', content: qualityTestKt },
   { path: 'android/app/src/test/java/com/hyperresearch/android/CiteCheckerTest.kt', category: 'Unit Tests', content: citeCheckTestKt },
   { path: 'android/app/src/test/java/com/hyperresearch/android/PipelineTierTest.kt', category: 'Unit Tests', content: pipelineTierTestKt },
+  { path: 'android/app/src/test/java/com/hyperresearch/android/WikiLinkGraphTest.kt', category: 'Unit Tests', content: wikiLinkGraphTestKt },
+  { path: 'android/app/src/test/java/com/hyperresearch/android/ShipGateValidatorTest.kt', category: 'Unit Tests', content: shipGateValidatorTestKt },
+  { path: 'android/app/src/test/java/com/hyperresearch/android/IndependenceAuditorTest.kt', category: 'Unit Tests', content: independenceAuditorTestKt },
 ];

@@ -91,6 +91,9 @@ interface HyperresearchDao {
     suspend fun getAllSources(limit: Int): List<SourceEntity>
 
     @Query("SELECT * FROM vault_notes ORDER BY updatedAtEpochMs DESC")
+    fun observeAllNotes(): Flow<List<VaultNoteEntity>>
+
+    @Query("SELECT * FROM vault_notes ORDER BY updatedAtEpochMs DESC")
     suspend fun getAllNotes(): List<VaultNoteEntity>
 
     @Query("SELECT * FROM vault_notes WHERE id = :id LIMIT 1")
@@ -98,6 +101,15 @@ interface HyperresearchDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertNote(note: VaultNoteEntity)
+
+    @Query("SELECT * FROM claims WHERE investigationId = :investigationId ORDER BY createdAtEpochMs ASC")
+    fun observeClaims(investigationId: String): Flow<List<ClaimEntity>>
+
+    @Query("SELECT * FROM claims WHERE investigationId = :investigationId ORDER BY createdAtEpochMs ASC")
+    suspend fun getClaimsForInvestigation(investigationId: String): List<ClaimEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertClaims(claims: List<ClaimEntity>)
 
     @Query("SELECT * FROM mcp_connection_logs ORDER BY id DESC LIMIT 120")
     fun observeMcpLogs(): Flow<List<McpConnectionLogEntity>>

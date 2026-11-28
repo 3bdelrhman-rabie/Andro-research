@@ -72,9 +72,14 @@ fun HyperresearchRoot(vm: HyperresearchViewModel = viewModel()) {
     val selectedId by vm.selectedInvestigationId.collectAsState()
     val steps by vm.selectedSteps.collectAsState()
     val sources by vm.selectedSources.collectAsState()
+    val claims by vm.selectedClaims.collectAsState()
     val quotes by vm.selectedQuotes.collectAsState()
     val contradictions by vm.selectedContradictions.collectAsState()
     val report by vm.selectedReport.collectAsState()
+    val notes by vm.allNotes.collectAsState()
+    val hubs by vm.vaultHubs.collectAsState()
+    val backlinksMap by vm.noteBacklinksMap.collectAsState()
+    val lintIssues by vm.vaultLintIssues.collectAsState()
     val banner by vm.statusBanner.collectAsState()
 
     LaunchedEffect(banner) {
@@ -173,8 +178,13 @@ fun HyperresearchRoot(vm: HyperresearchViewModel = viewModel()) {
                     selectedInvestigationId = selectedId,
                     report = report,
                     sources = sources,
+                    claims = claims,
                     quotes = quotes,
                     contradictions = contradictions,
+                    notes = notes,
+                    hubs = hubs,
+                    noteBacklinksMap = backlinksMap,
+                    lintIssues = lintIssues,
                     onSelectInvestigation = vm::selectInvestigation,
                     onExportMarkdown = vm::exportSelectedMarkdown
                 )

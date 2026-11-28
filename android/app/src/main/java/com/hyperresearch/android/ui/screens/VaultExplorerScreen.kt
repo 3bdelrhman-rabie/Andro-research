@@ -40,11 +40,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.hyperresearch.android.data.local.ClaimEntity
 import com.hyperresearch.android.data.local.ContradictionEntity
 import com.hyperresearch.android.data.local.ExtractedQuoteEntity
 import com.hyperresearch.android.data.local.FinalReportEntity
 import com.hyperresearch.android.data.local.InvestigationEntity
 import com.hyperresearch.android.data.local.SourceEntity
+import com.hyperresearch.android.data.local.VaultNoteEntity
+import com.hyperresearch.android.engine.HubRankResult
+import com.hyperresearch.android.ui.VaultLintIssue
 import com.hyperresearch.android.ui.theme.HyperresearchColors
 
 @Composable
@@ -53,15 +57,22 @@ fun VaultExplorerScreen(
     selectedInvestigationId: String?,
     report: FinalReportEntity?,
     sources: List<SourceEntity>,
+    claims: List<ClaimEntity>,
     quotes: List<ExtractedQuoteEntity>,
     contradictions: List<ContradictionEntity>,
+    notes: List<VaultNoteEntity>,
+    hubs: List<HubRankResult>,
+    noteBacklinksMap: Map<String, List<String>>,
+    lintIssues: List<VaultLintIssue>,
     onSelectInvestigation: (String) -> Unit,
     onExportMarkdown: () -> Unit
 ) {
     var activeTab by remember { mutableIntStateOf(0) }
     var showShipGateInfo by remember { mutableStateOf(false) }
     var expandedSourceId by remember { mutableStateOf<String?>(null) }
+    var expandedNoteId by remember { mutableStateOf<String?>(null) }
     val sourceMap = remember(sources) { sources.associateBy { it.id } }
+    val noteTitleMap = remember(notes) { notes.associate { it.id to it.title } }
 
     if (showShipGateInfo) {
         AlertDialog(
@@ -70,7 +81,7 @@ fun VaultExplorerScreen(
             title = { Text("Ship Gate Audit", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             text = {
                 Text(
-                    "Ship Gate checks citation density per 1k words, zero unresolved [N] markers, zero retracted DOIs/PubMed papers, and verbatim quote matching against local Room vault sources.",
+                    "Ship Gate checks language-aware word bounds, citation density, zero unresolved [N]/[[wikilink]] markers, zero unacknowledged retracted citations, verbatim quote & numeric claim grounding, and scaffold leak checks.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -84,7 +95,7 @@ fun VaultExplorerScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        if (investigations.isEmpty()) {
+        if (investigations.isEmpty() && notes.isEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -105,7 +116,7 @@ fun VaultExplorerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "Start a research task on Dashboard to store quotes, contradictions, and Markdown reports.",
+                            text = "Run an investigation or create notes via MCP to explore reports, claims, backlinks, and lint.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -117,7 +128,7 @@ fun VaultExplorerScreen(
             return
         }
 
-        val active = investigations.firstOrNull { it.id == selectedInvestigationId } ?: investigations.first()
+        val active = investigations.firstOrNull { it.id == selectedInvestigationId } ?: investigations.firstOrNull()
 
         Row(
             modifier = Modifier
@@ -128,7 +139,7 @@ fun VaultExplorerScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = active.vaultTag,
+                    text = active?.vaultTag ?: "mcp-notes",
                     style = MaterialTheme.typography.labelMedium,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.primary,
@@ -136,19 +147,21 @@ fun VaultExplorerScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = active.query,
+                    text = active?.query ?: "${notes.size} vault notes indexed",
                     style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Button(
-                onClick = onExportMarkdown,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Export MD", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (active != null) {
+                Button(
+                    onClick = onExportMarkdown,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                ) {
+                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Export MD", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
 
@@ -167,17 +180,32 @@ fun VaultExplorerScreen(
             Tab(
                 selected = activeTab == 1,
                 onClick = { activeTab = 1 },
-                text = { Text("Quotes (${quotes.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                text = { Text("Claims (${claims.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
             )
             Tab(
                 selected = activeTab == 2,
                 onClick = { activeTab = 2 },
-                text = { Text("Tensions (${contradictions.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                text = { Text("Quotes (${quotes.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
             )
             Tab(
                 selected = activeTab == 3,
                 onClick = { activeTab = 3 },
+                text = { Text("Tensions (${contradictions.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            )
+            Tab(
+                selected = activeTab == 4,
+                onClick = { activeTab = 4 },
                 text = { Text("Sources (${sources.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            )
+            Tab(
+                selected = activeTab == 5,
+                onClick = { activeTab = 5 },
+                text = { Text("Notes (${notes.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            )
+            Tab(
+                selected = activeTab == 6,
+                onClick = { activeTab = 6 },
+                text = { Text("Graph (${lintIssues.size})", maxLines = 1, overflow = TextOverflow.Ellipsis) }
             )
         }
 
@@ -217,22 +245,31 @@ fun VaultExplorerScreen(
                                             )
                                         }
                                     }
+                                    if (report.shipGateNotes.isNotBlank()) {
+                                        Text(
+                                            text = report.shipGateNotes,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
                                     Text(report.markdownContent, style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
                         } else {
                             Text(
-                                text = "Report synthesis in progress.",
+                                text = if (active != null) "Report synthesis in progress." else "No investigations run yet; browse Notes or Graph tabs.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                     items(investigations, key = { it.id }) { inv ->
-                        val isSelected = inv.id == active.id
+                        val isSelected = active?.id == inv.id
                         Card(
                             onClick = { onSelectInvestigation(inv.id) },
                             modifier = Modifier.fillMaxWidth(),
@@ -263,6 +300,98 @@ fun VaultExplorerScreen(
                 }
 
                 1 -> {
+                    if (claims.isEmpty()) {
+                        item {
+                            EmptyTabHint("No extracted claims stored for this investigation.")
+                        }
+                    } else {
+                        items(claims, key = { it.id }) { claim ->
+                            val stanceColor = when (claim.stance.lowercase()) {
+                                "supports" -> HyperresearchColors.SuccessGreen
+                                "refutes" -> MaterialTheme.colorScheme.error
+                                "mixed" -> HyperresearchColors.WarningAmber
+                                else -> MaterialTheme.colorScheme.primary
+                            }
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${claim.stance.uppercase()} · ${claim.confidence.uppercase()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = stanceColor,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = if (claim.verifiedInSource) "VERIFIED" else "UNVERIFIED",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (claim.verifiedInSource) HyperresearchColors.SuccessGreen else HyperresearchColors.WarningAmber,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Text(claim.claim, style = MaterialTheme.typography.bodyMedium)
+                                    if (claim.quotedSupport.isNotBlank()) {
+                                        Text(
+                                            text = "\"${claim.quotedSupport}\"",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 4,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    val numbersPreview = claim.numbersJson.takeIf { it != "[]" && it.isNotBlank() }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = sourceMap[claim.sourceId]?.title ?: claim.sourceId,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (numbersPreview != null) {
+                                            Text(
+                                                text = numbersPreview,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    if (claim.scopeConditions.isNotBlank()) {
+                                        Text(
+                                            text = "Scope: ${claim.scopeConditions}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                2 -> {
                     items(quotes, key = { it.id }) { quote ->
                         val src = sourceMap[quote.sourceId]
                         Card(
@@ -276,7 +405,7 @@ fun VaultExplorerScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "Verified Quote",
+                                        text = if (quote.verifiedInSource) "Verified Quote" else "Quote",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.weight(1f),
@@ -325,7 +454,7 @@ fun VaultExplorerScreen(
                     }
                 }
 
-                2 -> {
+                3 -> {
                     items(contradictions, key = { it.id }) { item ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
@@ -373,7 +502,7 @@ fun VaultExplorerScreen(
                     }
                 }
 
-                3 -> {
+                4 -> {
                     items(sources, key = { it.id }) { src ->
                         val isExpanded = expandedSourceId == src.id
                         Card(
@@ -420,6 +549,25 @@ fun VaultExplorerScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (src.oaRecoveryKind != null || src.independenceScore < 0.99) {
+                                    val badges = buildList {
+                                        src.oaRecoveryKind?.let { kind ->
+                                            val oaProvider = src.oaSource?.let { ":$it" }.orEmpty()
+                                            add("OA ${kind.uppercase()}$oaProvider")
+                                        }
+                                        if (src.independenceScore < 0.99) {
+                                            add("Indep ${"%.2f".format(src.independenceScore)}")
+                                        }
+                                    }.joinToString(" · ")
+                                    Text(
+                                        text = badges,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = HyperresearchColors.WarningAmber,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 if (src.summary.isNotBlank()) {
                                     Text(
                                         text = src.summary,
@@ -433,8 +581,223 @@ fun VaultExplorerScreen(
                         }
                     }
                 }
+
+                5 -> {
+                    if (notes.isEmpty()) {
+                        item {
+                            EmptyTabHint("No VaultNoteEntity notes saved yet.")
+                        }
+                    } else {
+                        items(notes, key = { it.id }) { note ->
+                            val isExpanded = expandedNoteId == note.id
+                            val backlinks = noteBacklinksMap[note.id].orEmpty()
+                            Card(
+                                onClick = { expandedNoteId = if (isExpanded) null else note.id },
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${note.noteType.uppercase()} · ${note.status}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (note.isRetracted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${note.wordCount}w · ${backlinks.size} links",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
+                                    Text(
+                                        text = note.title.ifBlank { note.id },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = if (isExpanded) 4 else 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "id: ${note.id}${note.parent.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (note.tagsCsv.isNotBlank()) {
+                                        Text(
+                                            text = "Tags: ${note.tagsCsv}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (isExpanded) {
+                                        if (backlinks.isNotEmpty()) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                                            Text(
+                                                text = "Backlinks (${backlinks.size}): " + backlinks.joinToString(", ") { srcId ->
+                                                    noteTitleMap[srcId]?.take(28) ?: srcId
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                maxLines = 3,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (note.body.isNotBlank()) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                                            Text(
+                                                text = note.body,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 18,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    item {
+                        SectionHeading("PageRank Hubs (${hubs.size})")
+                    }
+                    if (hubs.isEmpty()) {
+                        item {
+                            EmptyTabHint("No cross-note [[wikilink]] hubs formed yet.")
+                        }
+                    } else {
+                        items(hubs.take(12), key = { "hub-${it.noteId}" }) { hub ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = hub.title.ifBlank { hub.noteId },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = hub.noteId,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = "PR ${"%.3f".format(hub.rank)} · ${hub.inboundLinks} in",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        SectionHeading("Vault Lint (${lintIssues.size})")
+                    }
+                    if (lintIssues.isEmpty()) {
+                        item {
+                            EmptyTabHint("All vault health checks passed.")
+                        }
+                    } else {
+                        items(lintIssues.take(60)) { issue ->
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = issue.rule,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (issue.severity == "warning") HyperresearchColors.WarningAmber else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = issue.noteId,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = issue.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+@Composable
+private fun SectionHeading(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
+@Composable
+private fun EmptyTabHint(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis
+    )
+}
