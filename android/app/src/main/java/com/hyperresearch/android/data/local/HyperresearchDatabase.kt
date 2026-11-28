@@ -13,9 +13,10 @@ import androidx.room.RoomDatabase
         ExtractedQuoteEntity::class,
         ContradictionEntity::class,
         FinalReportEntity::class,
-        McpConnectionLogEntity::class
+        McpConnectionLogEntity::class,
+        VaultNoteEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = true
 )
 abstract class HyperresearchDatabase : RoomDatabase() {

@@ -50,7 +50,9 @@ class HyperresearchApplication : Application() {
             vaultRepository = vaultRepository,
             pipelineEngine = pipelineEngine,
             settingsRepository = settingsRepository,
+            contentExtractor = contentExtractor,
             scope = applicationScope
         )
     }
 }
+

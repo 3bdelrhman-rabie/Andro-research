@@ -8,18 +8,24 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.hyperresearch.android.HyperresearchApplication
 import com.hyperresearch.android.MainActivity
 import com.hyperresearch.android.R
 
 /**
- * Foreground Android Service keeping the embedded Ktor SSE MCP Server alive
- * across background sessions on localhost:<port>.
+ * Foreground Android Service keeping the embedded Ktor CIO dual-transport MCP Server
+ * alive and responsive across background app switches (e.g. Operit) using a partial
+ * CPU WakeLock and high-performance/low-latency WifiLock.
  */
 class McpForegroundService : Service() {
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -32,6 +38,7 @@ class McpForegroundService : Service() {
         when (action) {
             ACTION_STOP -> {
                 app.mcpServer.stop()
+                releaseLocks()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -49,10 +56,54 @@ class McpForegroundService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                acquireLocks()
                 app.mcpServer.start(port)
             }
         }
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        releaseLocks()
+        super.onDestroy()
+    }
+
+    private fun acquireLocks() {
+        if (wakeLock?.isHeld != true) {
+            val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Hyperresearch::McpServerWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(wifiMode, "Hyperresearch::McpServerWifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseLocks() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        }
+        wifiLock = null
     }
 
     private fun createNotificationChannel() {
@@ -89,8 +140,8 @@ class McpForegroundService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Hyperresearch MCP SSE Server")
-            .setContentText("Listening on http://localhost:$port/sse")
+            .setContentTitle("Hyperresearch MCP Server")
+            .setContentText("Listening on 0.0.0.0:$port (/sse, /mcp)")
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
@@ -125,3 +176,4 @@ class McpForegroundService : Service() {
         }
     }
 }
+

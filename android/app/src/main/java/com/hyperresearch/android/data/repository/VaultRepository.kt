@@ -8,6 +8,7 @@ import com.hyperresearch.android.data.local.InvestigationEntity
 import com.hyperresearch.android.data.local.McpConnectionLogEntity
 import com.hyperresearch.android.data.local.SourceEntity
 import com.hyperresearch.android.data.local.StepProgressEntity
+import com.hyperresearch.android.data.local.VaultNoteEntity
 import kotlinx.coroutines.flow.Flow
 
 class VaultRepository(private val dao: HyperresearchDao) {
@@ -34,6 +35,8 @@ class VaultRepository(private val dao: HyperresearchDao) {
 
     suspend fun saveSources(sources: List<SourceEntity>) = dao.upsertSources(sources)
     suspend fun getSources(investigationId: String): List<SourceEntity> = dao.getSourcesForInvestigation(investigationId)
+    suspend fun getAllSources(limit: Int): List<SourceEntity> = dao.getAllSources(limit.coerceIn(1, 500))
+    suspend fun getSourceByUrl(url: String): SourceEntity? = dao.getSourceByUrl(url)
     suspend fun searchVaultSources(query: String, limit: Int): List<SourceEntity> =
         dao.searchSources(query, limit.coerceIn(1, 200))
 
@@ -49,6 +52,36 @@ class VaultRepository(private val dao: HyperresearchDao) {
     suspend fun saveReport(report: FinalReportEntity) = dao.upsertReport(report)
     suspend fun getReport(investigationId: String): FinalReportEntity? =
         dao.getReportForInvestigation(investigationId)
+    suspend fun getAllReports(): List<FinalReportEntity> = dao.getAllReports()
+
+    suspend fun getAllNotes(): List<VaultNoteEntity> = dao.getAllNotes()
+    suspend fun getNoteById(id: String): VaultNoteEntity? = dao.getNoteById(id)
+    suspend fun saveNote(note: VaultNoteEntity) = dao.upsertNote(note)
+
+    suspend fun ensureAdHocInvestigationId(): String {
+        val sentinelId = "mcp-vault-ad-hoc"
+        if (dao.getInvestigation(sentinelId) == null) {
+            val now = System.currentTimeMillis()
+            dao.upsertInvestigation(
+                InvestigationEntity(
+                    id = sentinelId,
+                    vaultTag = "mcp-fetched-sources",
+                    query = "Ad-hoc sources fetched via MCP",
+                    tier = "MCP",
+                    modality = "collect",
+                    status = "COMPLETED",
+                    currentStepCode = "16",
+                    currentStepTitle = "MCP Vault",
+                    progressFraction = 1f,
+                    sourceCount = 0,
+                    contradictionCount = 0,
+                    createdAtEpochMs = now,
+                    updatedAtEpochMs = now
+                )
+            )
+        }
+        return sentinelId
+    }
 
     suspend fun appendMcpLog(direction: String, method: String, detail: String) {
         dao.insertMcpLog(
@@ -63,3 +96,4 @@ class VaultRepository(private val dao: HyperresearchDao) {
 
     suspend fun clearMcpLogs() = dao.clearMcpLogs()
 }
+

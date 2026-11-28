@@ -167,3 +167,28 @@ data class McpConnectionLogEntity(
     val method: String,
     val detail: String
 )
+
+@Entity(
+    tableName = "vault_notes",
+    indices = [Index("status"), Index("parent"), Index("doi")]
+)
+data class VaultNoteEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val body: String,
+    val status: String = "draft",
+    val noteType: String = "note",
+    val tagsCsv: String = "",
+    val parent: String = "",
+    val summary: String = "",
+    val sourceUrl: String = "",
+    val doi: String? = null,
+    val venue: String = "",
+    val citationCount: Int = 0,
+    val isRetracted: Boolean = false,
+    val oaVersion: String = "",
+    val wordCount: Int = 0,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long
+)
+

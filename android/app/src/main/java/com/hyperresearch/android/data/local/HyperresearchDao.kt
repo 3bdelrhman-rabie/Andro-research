@@ -72,6 +72,9 @@ interface HyperresearchDao {
     @Query("SELECT * FROM final_reports ORDER BY updatedAtEpochMs DESC")
     fun observeAllReports(): Flow<List<FinalReportEntity>>
 
+    @Query("SELECT * FROM final_reports ORDER BY updatedAtEpochMs DESC")
+    suspend fun getAllReports(): List<FinalReportEntity>
+
     @Query("SELECT * FROM final_reports WHERE investigationId = :investigationId LIMIT 1")
     fun observeReport(investigationId: String): Flow<FinalReportEntity?>
 
@@ -80,6 +83,21 @@ interface HyperresearchDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReport(report: FinalReportEntity)
+
+    @Query("SELECT * FROM sources WHERE url = :url LIMIT 1")
+    suspend fun getSourceByUrl(url: String): SourceEntity?
+
+    @Query("SELECT * FROM sources ORDER BY fetchedAtEpochMs DESC LIMIT :limit")
+    suspend fun getAllSources(limit: Int): List<SourceEntity>
+
+    @Query("SELECT * FROM vault_notes ORDER BY updatedAtEpochMs DESC")
+    suspend fun getAllNotes(): List<VaultNoteEntity>
+
+    @Query("SELECT * FROM vault_notes WHERE id = :id LIMIT 1")
+    suspend fun getNoteById(id: String): VaultNoteEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertNote(note: VaultNoteEntity)
 
     @Query("SELECT * FROM mcp_connection_logs ORDER BY id DESC LIMIT 120")
     fun observeMcpLogs(): Flow<List<McpConnectionLogEntity>>
@@ -90,3 +108,4 @@ interface HyperresearchDao {
     @Query("DELETE FROM mcp_connection_logs")
     suspend fun clearMcpLogs()
 }
+
