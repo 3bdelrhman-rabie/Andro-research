@@ -37,9 +37,11 @@ import io.ktor.server.routing.routing
 import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.currentCoroutineContext
@@ -99,6 +101,20 @@ class McpSseServer(
     private val sessions = ConcurrentHashMap<String, Channel<OutboundSseEnvelope>>()
     private val streamableSessions = ConcurrentHashMap<String, StreamableSessionState>()
     private val activeJobs = ConcurrentHashMap<String, ActiveResearchJob>()
+    private val researchExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    vaultRepository.logMcpEvent(
+                        direction = "ERR/PIPELINE",
+                        method = "deep_research",
+                        detail = "Uncaught research job error: ${throwable::class.simpleName}: ${throwable.message ?: "unknown"}"
+                    )
+                }
+            }
+        }
+    }
+    private val researchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + researchExceptionHandler)
     private var server: EmbeddedServer<*, *>? = null
     private var currentPort: Int = 8080
 
@@ -485,28 +501,25 @@ class McpSseServer(
             call.response.header("Mcp-Session-Id", newSessionId)
             created
         } else if (incomingSessionId != null) {
-            val existing = streamableSessions[incomingSessionId]
-            if (existing == null) {
-                logMcp("IN", "POST $path", "404 Not Found · unknown Mcp-Session-Id=$incomingSessionId")
-                val errPayload = json.encodeToString(
-                    JsonRpcResponse(
-                        id = JsonPrimitive("server-error"),
-                        error = JsonRpcError(code = -32001, message = "Session not found")
-                    )
-                )
-                call.respondText(
-                    errPayload,
-                    ContentType.Application.Json.withCharset(Charsets.UTF_8),
-                    HttpStatusCode.NotFound
-                )
-                return
+            val candidate = StreamableSessionState(
+                sessionId = incomingSessionId,
+                protocolVersion = incomingProtocolVersion ?: "2025-03-26",
+                initialized = true
+            )
+            val existing = streamableSessions.putIfAbsent(incomingSessionId, candidate)
+            val session = if (existing == null) {
+                updateActiveConnections()
+                logMcp("IN", "POST $path", "ADOPTED · re-registered Mcp-Session-Id=$incomingSessionId")
+                candidate
+            } else {
+                existing
             }
-            existing.lastSeenMs = System.currentTimeMillis()
+            session.lastSeenMs = System.currentTimeMillis()
             if (incomingProtocolVersion != null) {
-                existing.protocolVersion = incomingProtocolVersion
+                session.protocolVersion = incomingProtocolVersion
             }
-            call.response.header("Mcp-Session-Id", existing.sessionId)
-            existing
+            call.response.header("Mcp-Session-Id", session.sessionId)
+            session
         } else {
             null
         }
@@ -627,21 +640,18 @@ class McpSseServer(
             return
         }
 
-        val session = streamableSessions[sessionId]
-        if (session == null) {
-            logMcp("HTTP", "GET /mcp", "404 Not Found · unknown Mcp-Session-Id=$sessionId")
-            val errPayload = json.encodeToString(
-                JsonRpcResponse(
-                    id = JsonPrimitive("server-error"),
-                    error = JsonRpcError(code = -32001, message = "Session not found")
-                )
-            )
-            call.respondText(
-                errPayload,
-                ContentType.Application.Json.withCharset(Charsets.UTF_8),
-                HttpStatusCode.NotFound
-            )
-            return
+        val candidate = StreamableSessionState(
+            sessionId = sessionId,
+            protocolVersion = call.request.headers["MCP-Protocol-Version"]?.trim()?.takeIf { it.isNotEmpty() } ?: "2025-03-26",
+            initialized = true
+        )
+        val existing = streamableSessions.putIfAbsent(sessionId, candidate)
+        val session = if (existing == null) {
+            updateActiveConnections()
+            logMcp("SSE", "GET /mcp", "ADOPTED · re-registered Mcp-Session-Id=$sessionId")
+            candidate
+        } else {
+            existing
         }
 
         session.activeGetStreams += 1
@@ -1702,13 +1712,22 @@ class McpSseServer(
         val jobId = UUID.randomUUID().toString().take(8)
         val tracked = ActiveResearchJob(jobId = jobId, query = query)
         activeJobs[jobId] = tracked
-        tracked.job = scope.launch(Dispatchers.IO) {
+        tracked.job = researchScope.launch {
             try {
                 pipelineEngine.runInvestigation(query, tier, modality, settingsRepository.settings.value)
                     .collect { event ->
                         tracked.vaultTag = event.vaultTag
                         tracked.currentStep = "${event.step.stepCode}: ${event.message}"
                     }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                tracked.currentStep = "FAILED: ${t.message ?: t::class.simpleName ?: "error"}"
+                vaultRepository.logMcpEvent(
+                    direction = "ERR/PIPELINE",
+                    method = "deep_research",
+                    detail = "job=$jobId failed: ${t.message ?: t::class.simpleName}"
+                )
             } finally {
                 activeJobs.remove(jobId)
             }
@@ -1788,6 +1807,10 @@ class McpSseServer(
             put("source_count", inv.sourceCount)
             put("contradiction_count", inv.contradictionCount)
             put("active_background_jobs", activeJobs.size)
+            if (inv.status.equals("RUNNING", ignoreCase = true)) {
+                put("poll_after_seconds", 8)
+                put("note", "Investigation is actively running. Wait 8 seconds before calling get_research_status again.")
+            }
             put("steps", buildJsonArray {
                 steps.forEach { s ->
                     add(buildJsonObject {

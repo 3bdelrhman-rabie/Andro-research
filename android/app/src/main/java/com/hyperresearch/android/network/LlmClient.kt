@@ -2,6 +2,7 @@ package com.hyperresearch.android.network
 
 import com.hyperresearch.android.data.settings.AppSettings
 import com.hyperresearch.android.data.settings.LlmProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -17,6 +18,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
 
 /**
  * Multi-provider LLM client supporting Gemini, OpenAI, Anthropic, and OpenRouter endpoints.
@@ -26,6 +28,12 @@ class LlmClient(
     private val httpClient: OkHttpClient,
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) {
+    private val llmHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
     suspend fun complete(
         settings: AppSettings,
         systemPrompt: String,
@@ -36,12 +44,17 @@ class LlmClient(
             return@withContext Result.failure(IllegalStateException("Missing LLM API key in Settings"))
         }
 
-        runCatching {
-            when (settings.llmProvider) {
+        try {
+            val text = when (settings.llmProvider) {
                 LlmProvider.GEMINI -> callGemini(settings, systemPrompt, userPrompt, temperature)
                 LlmProvider.OPENAI, LlmProvider.OPENROUTER -> callOpenAiCompatible(settings, systemPrompt, userPrompt, temperature)
                 LlmProvider.ANTHROPIC -> callAnthropic(settings, systemPrompt, userPrompt, temperature)
             }
+            Result.success(text)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -77,7 +90,7 @@ class LlmClient(
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        llmHttpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Gemini HTTP ${resp.code}: $raw")
             val root = json.parseToJsonElement(raw).jsonObject
@@ -115,7 +128,7 @@ class LlmClient(
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        llmHttpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("LLM HTTP ${resp.code}: $raw")
             val root = json.parseToJsonElement(raw).jsonObject
@@ -151,7 +164,7 @@ class LlmClient(
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(req).execute().use { resp ->
+        llmHttpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) error("Anthropic HTTP ${resp.code}: $raw")
             val root = json.parseToJsonElement(raw).jsonObject
