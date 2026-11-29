@@ -167,8 +167,8 @@ class McpSseServer(
         val engine = try {
             val built = embeddedServer(CIO, configure = {
                 connector {
-                    host = "0.0.0.0"
-                    port = clampedPort
+                    this.host = "0.0.0.0"
+                    this.port = clampedPort
                 }
                 // Prevent Ktor CIO's 45s default idle timeout from closing long-lived SSE streams.
                 connectionIdleTimeoutSeconds = 86400
