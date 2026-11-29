@@ -70,6 +70,7 @@ import kotlinx.serialization.json.put
 import java.net.URI
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Embedded Ktor CIO MCP Server supporting dual transports matching the official MCP Python SDK:
@@ -101,17 +102,13 @@ class McpSseServer(
     private val sessions = ConcurrentHashMap<String, Channel<OutboundSseEnvelope>>()
     private val streamableSessions = ConcurrentHashMap<String, StreamableSessionState>()
     private val activeJobs = ConcurrentHashMap<String, ActiveResearchJob>()
-    private val researchExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+    private val researchExceptionHandler = CoroutineExceptionHandler { _: CoroutineContext, throwable: Throwable ->
         if (throwable !is CancellationException) {
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    vaultRepository.logMcpEvent(
-                        direction = "ERR/PIPELINE",
-                        method = "deep_research",
-                        detail = "Uncaught research job error: ${throwable::class.simpleName}: ${throwable.message ?: "unknown"}"
-                    )
-                }
-            }
+            logMcp(
+                direction = "ERR/PIPELINE",
+                method = "deep_research",
+                detail = "Uncaught research job error: ${throwable::class.simpleName}: ${throwable.message ?: "unknown"}"
+            )
         }
     }
     private val researchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + researchExceptionHandler)
@@ -1723,7 +1720,7 @@ class McpSseServer(
                 throw e
             } catch (t: Throwable) {
                 tracked.currentStep = "FAILED: ${t.message ?: t::class.simpleName ?: "error"}"
-                vaultRepository.logMcpEvent(
+                logMcp(
                     direction = "ERR/PIPELINE",
                     method = "deep_research",
                     detail = "job=$jobId failed: ${t.message ?: t::class.simpleName}"
